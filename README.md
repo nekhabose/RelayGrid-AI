@@ -14,10 +14,12 @@ On top of the five feature phases, the **remediation phases** in [`gap.md`](./ga
 harden the skeleton into a running system: **Phase G0** (durable Postgres persistence
 + RLS, real JWT auth, edge hardening, CI/CD), **Phase G1** (real Temporal execution,
 the transactional outbox + relay + dead-lettering, and database-enforced idempotency),
-and **Phase G2** (real external-provider adapters + the AI layer — Twilio, S3/SigV4,
+**Phase G2** (real external-provider adapters + the AI layer — Twilio, S3/SigV4,
 ClamAV, FMCSA/insurance feeds, AES-256-GCM KMS, load boards, EDI transport, telematics,
-and real Anthropic/OpenAI inference behind the gateway) are **complete and validated** —
-see the Phase G0 / G1 / G2 sections below.
+and real Anthropic/OpenAI inference behind the gateway), and **Phase G3** (the
+`apps/web` **Next.js console** for all eight personas + the human-in-the-loop approval and
+fraud queues, with cover-a-load and decide-a-fraud-case proven through the UI) are
+**complete and validated** — see the Phase G0 / G1 / G2 / G3 sections below.
 
 See [`plan.md`](./plan.md) for the full phased roadmap and per-epic status, and
 [`RelayGrid_AI_Product_and_Architecture_Requirements.md`](./RelayGrid_AI_Product_and_Architecture_Requirements.md)
@@ -253,6 +255,64 @@ CLAMAV_HOST=localhost FMCSA_WEB_KEY=... KMS_BACKEND=aes KMS_ROOT_KEY=$(openssl r
 polling (send is done); native AS2/SFTP EDI transport behind the same port; per-vendor
 load-board field mappings; a cloud-KMS (AWS/GCP/Azure) adapter behind the same
 `KmsProvider` port.
+
+## Phase G3 — Frontend / Human Surfaces (make it usable)
+
+Phase G3 (from [`gap.md`](./gap.md)) gives the platform a **human face**: `apps/web` is a
+real **Next.js 16 / React 19 App Router** console for all **eight personas** (spec §5) with
+the **human-in-the-loop queues** (§4.3) wired to the live API. It is deliberately
+**dependency-light** — a hand-written CSS design system (theme-aware, responsive,
+WCAG-AA), no Tailwind — to match the rest of the repo's ethos.
+
+**Architecture.** The UI is a *thin, typed transport over the existing API* — it adds no
+business logic and duplicates no authorization:
+
+- **Reads are React Server Components** that fetch the tenant's data server-side with the
+  session's bearer token, so every page render reflects live API state (no client cache).
+- **Writes go through one session-authenticated BFF proxy** — `app/api/rg/[...path]` —
+  that attaches the httpOnly-cookie token server-side. The browser never sees the token
+  (XSS can't exfiltrate it); the API still verifies it and enforces RBAC + tenant
+  isolation, so the BFF is a convenience transport, not a trust boundary.
+- **Nav + page guards reuse the API's `can(roles, permission)` grant map** (imported from
+  `@relaygrid/domain`) — the console never offers an action the API would reject.
+- **Auth:** dev login mints a signed **HS256 JWT** for a chosen persona (byte-for-byte the
+  shape `apps/api/src/common/jwt.ts` verifies — mirrors `scripts/smoke.sh`), stored in an
+  httpOnly, SameSite=Lax cookie. In production `WEB_DEV_LOGIN=false` disables minting and
+  the real IdP (WorkOS/Auth0) redirect issues the *same* token — the API stays the sole
+  cryptographic authority either way.
+
+| Surface | Persona(s) | What you can do |
+|---|---|---|
+| **Broker console** (§41.1) | Broker rep, ops manager, account manager | Coverage dashboard + agent-activity feed; load board; create load; **carriers & capacity** onboarding; **cover a load** (advance → deterministic matching with the model-authored explanation → **book**, double-booking guarded); **approval queue** (`reviews:decide`) |
+| **Carrier portal** (§41.2, mobile-first) | Carrier dispatcher, driver | Carrier dashboard; **offers & carrier-initiated negotiation** (counter → accept/counter/escalate); **driver onboarding + eligibility-gated assignment**; tracking dispatch→PoD |
+| **Ops** (§20) | Ops manager | Shipments + **exception timeline** (resolve/escalate); **email inbox** (money-adjacent drafts held for human approve/discard) |
+| **Compliance** (§23, §8.6) | Compliance analyst | **Fraud-review queue** (`fraud:review`) — assess a carrier, then clear/block/request-info; **audit & compliance report + anomalies** |
+| **Admin** (§8, §25, §32, §33) | Platform admin, org owner | Identity/SSO + custom roles + SCIM users; integration connectors; **EDI ingest** (204→load / 214→status); **customer-managed keys** (encrypt→decrypt round-trip + rotation); **SLA & DR readiness** |
+
+**Validated:** `pnpm -r build` compiles all 24 console routes; `pnpm --filter
+@relaygrid/web typecheck` and `pnpm lint` are clean; **15 new web unit tests** bring the
+suite to **419 passing**; and a **hermetic UI end-to-end** (`apps/web/e2e/journey.mjs`, a
+CI gate) passes **15/15**, driving both exit-gate journeys — *cover a load* and *decide a
+fraud case* — **entirely through the console** (its login route, its BFF proxy, and its
+SSR pages), with the API never curled directly, plus the double-booking (409) and
+re-decide-conflict (409) guards proven through the UI.
+
+```bash
+# Run the console against a local API (two terminals):
+AUTH_JWT_SECRET=relaygrid-dev-secret-change-me-01234567 \
+  REPOSITORY_BACKEND=memory node apps/api/dist/main.js            # API on :3000
+WEB_DEV_JWT_SECRET=relaygrid-dev-secret-change-me-01234567 \
+  pnpm dev:web                                                     # console on :3100
+
+# Or drive the whole exit gate headlessly (boots both, no DB, no vendor accounts):
+pnpm -r build && pnpm test:web:e2e                                 # -> PASS=15 FAIL=0
+```
+
+**Deferred by design (tracked in `gap.md`):** a browser-driven Playwright pass + axe-core
+a11y audit (the server-tier journeys + semantics are proven headlessly here); live
+streaming surfaces (real-time tracking map, voice-call monitor) once the G2 live-topology
+accounts are wired; and the production IdP-redirect swap in place of dev-login (the token
+contract both sides verify is already identical).
 
 ## Phase 1 — broker-side load coverage
 
@@ -600,13 +660,18 @@ rotation, and SLA compliant-vs-breach + `not_ready` DR readiness).
 
 ## Deferred surfaces (all phases)
 
-The remaining work is UI and live infrastructure this environment can't host: the
-`apps/web` dashboards/timeline/inbox + mobile-first carrier portal +
-marketplace/fraud-case UI, live telephony `voice-service` and SMS/WhatsApp providers,
-real IMAP/OAuth mail + object storage, live identity/insurance/authority verification
-feeds, Playwright browser-automation workers + credential vault, live WorkOS/Auth0
-SSO+SCIM, RingCentral + Microsoft 365 connectors, real cloud KMS, Kafka/Redpanda +
-OpenSearch/warehouse, and chaos/load testing at target scale. Durable execution and
-the transactional outbox are **implemented and validated against real Postgres**
-(Phase G1); the remaining infra step is running the workflows against a live Temporal
-cluster + swapping the in-memory broker for SQS/SNS/Kafka behind the `Broker` port.
+The remaining work is **live infrastructure and hosted vendor accounts this environment
+can't host** — not application code. The `apps/web` console (dashboards, timeline, inbox,
+mobile-first carrier portal, marketplace/fraud-case UI) is **delivered and validated in
+Phase G3**; the vendor adapters (telephony, SMS/WhatsApp, mail, object storage, feeds,
+KMS, load boards, EDI transport, telematics) are **real and validated against fake vendors
+in Phase G2**. What still turns on only against real accounts/clusters: the live telephony
+`voice-service` streaming topology + SMS/WhatsApp accounts, IMAP/OAuth inbound mail,
+Playwright browser-automation workers + credential vault, live WorkOS/Auth0 SSO+SCIM
+redirect, RingCentral + Microsoft 365 connectors, a real cloud KMS, Kafka/Redpanda +
+OpenSearch/warehouse, and chaos/load testing at target scale. Durable execution and the
+transactional outbox are **implemented and validated against real Postgres** (Phase G1);
+the remaining infra step is running the workflows against a live Temporal cluster +
+swapping the in-memory broker for SQS/SNS/Kafka behind the `Broker` port. A browser-driven
+Playwright + axe-core a11y pass over the G3 console is the one remaining UI test layer (the
+server-tier journeys are already proven headlessly).

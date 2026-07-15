@@ -86,6 +86,12 @@ jobs:
           if [ $RC -ne 0 ]; then echo '--- api log ---'; cat /tmp/api.log; fi
           exit $RC
 
+      - name: Web UI end-to-end (Phase G3 exit gate — cover a load & decide a fraud case through the console)
+        # Boots the API (in-memory) + the built Next.js console on private ports and
+        # drives both exit-gate journeys entirely through the web tier (login route,
+        # BFF proxy, and SSR renders). No database, no vendor accounts.
+        run: node apps/web/e2e/journey.mjs
+
   # ---------------------------------------------------------------------------
   # Publish API + worker images to GHCR on a tagged release (exit gate G0 #4).
   # ---------------------------------------------------------------------------

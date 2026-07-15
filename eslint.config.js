@@ -3,7 +3,7 @@ const tseslint = require('typescript-eslint');
 
 module.exports = tseslint.config(
   {
-    ignores: ['**/dist/**', '**/node_modules/**', '**/*.tsbuildinfo', '.turbo/**'],
+    ignores: ['**/dist/**', '**/node_modules/**', '**/*.tsbuildinfo', '.turbo/**', '**/.next/**', '**/next-env.d.ts'],
   },
   ...tseslint.configs.recommended,
   {

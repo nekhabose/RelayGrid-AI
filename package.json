@@ -16,6 +16,8 @@
     "format": "prettier --write .",
     "dev:api": "pnpm --filter @relaygrid/api dev",
     "dev:worker": "pnpm --filter @relaygrid/workflow-worker dev",
+    "dev:web": "pnpm --filter @relaygrid/web dev",
+    "test:web:e2e": "node apps/web/e2e/journey.mjs",
     "db:migrate": "pnpm --filter @relaygrid/db migrate",
     "infra:up": "docker compose up -d",
     "infra:down": "docker compose down -v",
