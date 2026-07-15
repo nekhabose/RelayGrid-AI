@@ -21,3 +21,9 @@ export * from './integration';
 export * from './tms';
 export * from './document';
 export * from './email';
+// Phase 3 — Carrier Dispatcher Side
+export * from './driver';
+export * from './carrier-preference';
+export * from './messaging';
+export * from './recommendation';
+export * from './appointment';

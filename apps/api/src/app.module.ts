@@ -18,6 +18,11 @@ import { IntegrationsController } from './integrations/integrations.controller';
 import { TrackingController } from './tracking/tracking.controller';
 import { DocumentsController } from './documents/documents.controller';
 import { EmailController } from './email/email.controller';
+import { DriversController } from './drivers/drivers.controller';
+import { CarrierPreferencesController } from './carrier-preferences/carrier-preferences.controller';
+import { MessagingController } from './messaging/messaging.controller';
+import { OffersController } from './offers/offers.controller';
+import { AppointmentsController } from './appointments/appointments.controller';
 
 @Module({})
 export class AppModule {
@@ -38,6 +43,11 @@ export class AppModule {
         TrackingController,
         DocumentsController,
         EmailController,
+        DriversController,
+        CarrierPreferencesController,
+        MessagingController,
+        OffersController,
+        AppointmentsController,
         DashboardController,
       ],
       providers: [

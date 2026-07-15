@@ -270,6 +270,91 @@ DASH3=$(curl -s "$BASE/v1/dashboard" -H "authorization: Bearer $TOKEN_A")
 check "dashboard exposes activeShipments" "yes" "$(printf '%s' "$DASH3" | grep -q activeShipments && echo yes || echo no)"
 check "dashboard exposes openExceptions"  "yes" "$(printf '%s' "$DASH3" | grep -q openExceptions && echo yes || echo no)"
 
+# ---------------------------------------------------------------------------
+# Phase 3 — carrier dispatcher side (drivers §10.4, preferences §10.5,
+# messaging §17, recommendations/offers §13/§18, appointments §21, portal §41.2).
+# ---------------------------------------------------------------------------
+echo "Phase 3 driver onboarding & assignment"
+
+# A fresh coverable carrier + truck + load for the dispatcher-side flows.
+CARRIER3=$(jpost /v1/carriers "$TOKEN_A" '{"legalName":"Dispatch Freight","mcNumber":"654321","equipmentTypes":["dry_van"],"operatingStates":["IL","TX"],"preferred":true}' car-3)
+CARRIER3_ID=$(field "$CARRIER3" carrierId)
+AVAIL3=$(jpost /v1/availability "$TOKEN_A" "{\"carrierId\":\"$CARRIER3_ID\",\"equipment\":\"dry_van\",\"originCity\":\"Chicago\",\"originState\":\"IL\",\"lat\":41.9,\"lng\":-87.7,\"availableFrom\":\"$AV_FROM\",\"availableUntil\":\"$AV_UNTIL\",\"postedAt\":\"$POSTED\",\"expiresAt\":\"$EXPIRES\"}" av-3)
+AVAIL3_ID=$(field "$AVAIL3" availabilityId)
+LOAD3_ID=$(mk_negotiating_load REF-300 load-3)
+check "phase 3 fixtures created" "yes" "$([ -n "$CARRIER3_ID" ] && [ -n "$AVAIL3_ID" ] && [ -n "$LOAD3_ID" ] && echo yes || echo no)"
+
+# Driver create is gated by drivers:manage (dispatchers have it).
+DRIVER=$(jpost /v1/drivers "$TOKEN_A" "{\"carrierId\":\"$CARRIER3_ID\",\"name\":\"Jordan Rivera\",\"phone\":\"+13125550123\",\"licenseState\":\"IL\",\"licenseVerificationStatus\":\"verified\",\"trackingConsent\":true}" drv-1)
+DRIVER_ID=$(field "$DRIVER" driverId)
+check "driver created"              "yes" "$([ -n "$DRIVER_ID" ] && echo yes || echo no)"
+ASSIGN=$(jpost "/v1/drivers/$DRIVER_ID/assignment" "$TOKEN_A" "{\"carrierId\":\"$CARRIER3_ID\",\"loadId\":\"$LOAD3_ID\",\"truckId\":\"truck-1\"}")
+check "eligible driver assigned"    "yes" "$(printf '%s' "$ASSIGN" | grep -q '"assigned":true' && echo yes || echo no)"
+
+# An unverified, no-consent driver is NOT assigned — it routes to a review (§24.1).
+DRIVER_BAD=$(jpost /v1/drivers "$TOKEN_A" "{\"carrierId\":\"$CARRIER3_ID\",\"name\":\"Sam Doe\",\"phone\":\"+13125559000\",\"licenseState\":\"IL\"}" drv-2)
+DRIVER_BAD_ID=$(field "$DRIVER_BAD" driverId)
+ASSIGN_BAD=$(jpost "/v1/drivers/$DRIVER_BAD_ID/assignment" "$TOKEN_A" "{\"carrierId\":\"$CARRIER3_ID\",\"loadId\":\"$LOAD3_ID\"}")
+check "ineligible driver -> review"  "yes" "$(printf '%s' "$ASSIGN_BAD" | grep -q '"assigned":false' && echo yes || echo no)"
+check "cross-tenant driver read -> 404" "404" "$(status GET "/v1/drivers/$DRIVER_ID" "$TOKEN_B")"
+
+echo "Phase 3 preference learning"
+PREF=$(jpost /v1/carrier-preferences "$TOKEN_A" "{\"carrierId\":\"$CARRIER3_ID\",\"kind\":\"preferred_destination\",\"value\":\"TX\"}" pref-1)
+check "explicit preference recorded" "yes" "$([ -n "$(field "$PREF" preferenceId)" ] && echo yes || echo no)"
+# Low-confidence inferred preference is held for human confirmation (§10.5).
+PROP=$(jpost /v1/carrier-preferences/proposals "$TOKEN_A" "{\"carrierId\":\"$CARRIER3_ID\",\"kind\":\"preferred_lane\",\"value\":\"IL->TX\",\"acceptedCount\":1,\"rejectedCount\":1}")
+check "inferred pref needs confirmation" "yes" "$(printf '%s' "$PROP" | grep -q '"decision":"require_confirmation"' && echo yes || echo no)"
+PROP_ID=$(field "$PROP" id)
+check "confirm proposed preference -> 200" "200" "$(status POST "/v1/carrier-preferences/$PROP_ID/confirmation" "$TOKEN_A" '{"approve":true}')"
+
+echo "Phase 3 messaging (§17.3 consent/opt-out)"
+# Messaging is gated by messaging:manage (managers have it, dispatchers do not).
+check "dispatcher cannot message -> 403" "403" "$(status POST /v1/messages "$TOKEN_A" '{"channel":"sms","contactAddress":"+1","body":"hi"}')"
+# An inbound STOP opts the contact out; a later send to them is blocked (§17.3).
+status POST /v1/messages/inbound "$TOKEN_MGR" '{"channel":"sms","contactAddress":"+13125550123","body":"STOP"}' >/dev/null
+BLOCKED=$(jpost /v1/messages "$TOKEN_MGR" '{"channel":"sms","contactAddress":"+13125550123","body":"Load available","config":{"mode":"autonomous"}}')
+check "opted-out send is blocked"    "yes" "$(printf '%s' "$BLOCKED" | grep -q '"action":"block"' && echo yes || echo no)"
+# Money-adjacent content is held for a human even in autonomous mode (§26.7).
+HELD=$(jpost /v1/messages "$TOKEN_MGR" '{"channel":"sms","contactAddress":"+13125559999","body":"We can pay $2000 for this load","config":{"mode":"autonomous"}}')
+check "money-adjacent held for approval" "yes" "$(printf '%s' "$HELD" | grep -q '"action":"await_approval"' && echo yes || echo no)"
+# A safe, consented, non-money message auto-sends at noon.
+SENT=$(jpost /v1/messages "$TOKEN_MGR" '{"channel":"sms","contactAddress":"+13125551111","body":"Your appointment is confirmed","localHour":12,"config":{"mode":"autonomous"}}')
+check "safe message auto-sends"       "yes" "$(printf '%s' "$SENT" | grep -q '"action":"send"' && echo yes || echo no)"
+
+echo "Phase 3 recommendations, offers & carrier negotiation"
+RECS=$(jpost /v1/offers/recommendations "$TOKEN_A" "{\"carrierId\":\"$CARRIER3_ID\",\"availabilityId\":\"$AVAIL3_ID\"}")
+check "recommendations returned"      "yes" "$(printf '%s' "$RECS" | grep -q "$LOAD3_ID" && echo yes || echo no)"
+OFFER=$(jpost /v1/offers "$TOKEN_A" "{\"carrierId\":\"$CARRIER3_ID\",\"loadId\":\"$LOAD3_ID\",\"availabilityId\":\"$AVAIL3_ID\",\"channel\":\"sms\",\"offeredRateCents\":190000}")
+OFFER_ID=$(field "$OFFER" id)
+check "offer sent to carrier"         "yes" "$([ -n "$OFFER_ID" ] && echo yes || echo no)"
+# A carrier ask within authority (target 1800, max 2400) is accepted.
+COUNTER=$(jpost "/v1/offers/$OFFER_ID/counter" "$TOKEN_A" '{"carrierAskCents":200000}')
+check "in-authority counter accepted" "yes" "$(printf '%s' "$COUNTER" | grep -q '"type":"accept"' && echo yes || echo no)"
+# A carrier ask beyond authority escalates to a human review (§24.1).
+OFFER2=$(jpost /v1/offers "$TOKEN_A" "{\"carrierId\":\"$CARRIER3_ID\",\"loadId\":\"$LOAD3_ID\",\"availabilityId\":\"$AVAIL3_ID\",\"channel\":\"sms\",\"offeredRateCents\":190000}")
+OFFER2_ID=$(field "$OFFER2" id)
+COUNTER2=$(jpost "/v1/offers/$OFFER2_ID/counter" "$TOKEN_A" '{"carrierAskCents":300000}')
+check "over-authority ask escalates"  "yes" "$(printf '%s' "$COUNTER2" | grep -q '"type":"escalate"' && echo yes || echo no)"
+
+echo "Phase 3 appointment scheduling (§21)"
+APPT=$(jpost /v1/appointments "$TOKEN_A" "{\"loadId\":\"$LOAD3_ID\",\"stop\":\"pickup\",\"facilityName\":\"Chicago DC\",\"schedulingChannel\":\"facility_api\",\"requestedStart\":\"$PK_START\",\"requestedEnd\":\"$PK_END\"}" appt-1)
+APPT_ID=$(field "$APPT" appointmentId)
+check "appointment requested"         "yes" "$([ -n "$APPT_ID" ] && echo yes || echo no)"
+CONF=$(jpost "/v1/appointments/$APPT_ID/attempt" "$TOKEN_A" '{"attempt":{"schedulingChannel":"facility_api","facilityConfirmed":true,"confirmationNumber":"CONF-9"},"details":{"confirmationNumber":"CONF-9","dock":"3"}}')
+check "facility appointment confirmed" "yes" "$(printf '%s' "$CONF" | grep -q '"outcome":"confirmed"' && echo yes || echo no)"
+# An uncertain browser-portal automation never self-confirms — it needs review (§21.4).
+APPT2=$(jpost /v1/appointments "$TOKEN_A" "{\"loadId\":\"$LOAD3_ID\",\"stop\":\"delivery\",\"facilityName\":\"Dallas DC\",\"schedulingChannel\":\"web_portal\",\"requestedStart\":\"$DL_START\",\"requestedEnd\":\"$DL_END\"}" appt-2)
+APPT2_ID=$(field "$APPT2" appointmentId)
+UNCERTAIN=$(jpost "/v1/appointments/$APPT2_ID/attempt" "$TOKEN_A" '{"attempt":{"schedulingChannel":"web_portal","automationConfidence":0.4}}')
+check "uncertain portal -> human review" "yes" "$(printf '%s' "$UNCERTAIN" | grep -q '"outcome":"requires_human_review"' && echo yes || echo no)"
+
+echo "Phase 3 carrier dashboard (§41.2)"
+check "carrier dashboard gated -> 200" "200" "$(status GET /v1/dashboard/carrier "$TOKEN_A")"
+CDASH=$(curl -s "$BASE/v1/dashboard/carrier" -H "authorization: Bearer $TOKEN_A")
+check "carrier dashboard exposes offers"       "yes" "$(printf '%s' "$CDASH" | grep -q '"offers"' && echo yes || echo no)"
+check "carrier dashboard exposes driverAssignments" "yes" "$(printf '%s' "$CDASH" | grep -q driverAssignments && echo yes || echo no)"
+check "carrier dashboard tenant-isolated"      "0" "$(curl -s "$BASE/v1/dashboard/carrier" -H "authorization: Bearer $TOKEN_MGR_B" | sed -n 's/.*"offers":\([0-9]*\).*/\1/p')"
+
 echo "-------------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

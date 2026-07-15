@@ -19,6 +19,11 @@ const FREIGHT_OPS: Permission[] = [
   'tracking:read',
   'tracking:manage',
   'documents:manage',
+  // Phase 3 — carrier dispatcher side: manage drivers, appointments, and read
+  // the carrier portal surface.
+  'drivers:manage',
+  'appointments:manage',
+  'carrier_portal:read',
 ];
 
 const GRANTS: Record<Role, Permission[]> = {
@@ -31,6 +36,7 @@ const GRANTS: Record<Role, Permission[]> = {
     'integrations:manage',
     'integrations:sync',
     'email:manage',
+    'messaging:manage',
     'recordings:view',
     'data:export',
     'agent_settings:manage',
@@ -51,6 +57,7 @@ const GRANTS: Record<Role, Permission[]> = {
     'integrations:manage',
     'integrations:sync',
     'email:manage',
+    'messaging:manage',
     'recordings:view',
     'agent_settings:manage',
     'users:manage',
@@ -71,6 +78,7 @@ const GRANTS: Record<Role, Permission[]> = {
     'reviews:decide',
     'integrations:sync',
     'email:manage',
+    'messaging:manage',
     ...FREIGHT_OPS,
     'ping:create',
     'ping:read',
@@ -81,6 +89,7 @@ const GRANTS: Record<Role, Permission[]> = {
     'carriers:edit',
     'documents:view',
     'email:manage',
+    'messaging:manage',
     ...FREIGHT_OPS,
     'ping:create',
     'ping:read',
@@ -93,6 +102,8 @@ const GRANTS: Record<Role, Permission[]> = {
     'bookings:read',
     'tracking:read',
     'email:manage',
+    'messaging:manage',
+    'carrier_portal:read',
     'ping:read',
   ],
   dispatcher: [
@@ -113,7 +124,7 @@ const GRANTS: Record<Role, Permission[]> = {
     'ping:read',
   ],
   finance_analyst: ['rates:view', 'data:export', 'loads:read', 'bookings:read', 'ping:read'],
-  read_only: ['rates:view', 'documents:view', 'loads:read', 'carriers:read', 'bookings:read', 'ping:read'],
+  read_only: ['rates:view', 'documents:view', 'loads:read', 'carriers:read', 'bookings:read', 'carrier_portal:read', 'ping:read'],
   integration_service: [
     'loads:create',
     'loads:read',
@@ -135,6 +146,7 @@ const GRANTS: Record<Role, Permission[]> = {
     'integrations:manage',
     'integrations:sync',
     'email:manage',
+    'messaging:manage',
     'recordings:view',
     'data:export',
     'agent_settings:manage',

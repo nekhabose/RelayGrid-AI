@@ -45,6 +45,21 @@ export const EVENT_TYPES = [
   'email.classified',
   'email.drafted',
   'email.sent',
+  // Phase 3 events — carrier dispatcher side
+  'driver.created',
+  'driver.assigned',
+  'carrier_preference.recorded',
+  'carrier_preference.confirmed',
+  'message.received',
+  'message.sent',
+  'message.opted_out',
+  'message.delivery_updated',
+  'recommendation.generated',
+  'offer.sent',
+  'appointment.requested',
+  'appointment.confirmed',
+  'appointment.rescheduled',
+  'appointment.review_requested',
   // Phase 0 reference-flow event
   'ping.created',
 ] as const;

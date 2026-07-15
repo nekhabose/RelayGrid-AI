@@ -1,11 +1,12 @@
 # RelayGrid AI
 
 AI-native freight operations and marketplace platform. This repository implements
-the backend correctness core of three phases:
+the backend correctness core of four phases:
 
 - **Phase 0 — Foundations:** the production-shaped, multi-tenant skeleton with every cross-cutting guardrail.
 - **Phase 1 — Broker-side load coverage:** loads, carriers, availability + freshness, matching, negotiation, and the **double-booking-safe** booking + cover-load workflow.
 - **Phase 2 — TMS & tracking:** the **integration platform + TMS connector** (idempotent webhook sync + reconciliation), **shipment tracking** (lifecycle + deterministic exception handling), **document/PoD capture**, and the **email agent** — plus the tracking-exception Temporal workflow.
+- **Phase 3 — Carrier dispatcher side:** **driver profiles + assignment gate**, **carrier preference learning**, the **SMS/WhatsApp messaging platform** (consent/opt-out/quiet-hours), **carrier-facing load recommendations + offers + carrier-initiated negotiation**, **appointment scheduling** (with the uncertain-automation → human-review guardrail), and the carrier dashboard read surface.
 
 See [`plan.md`](./plan.md) for the full phased roadmap and per-epic status, and
 [`RelayGrid_AI_Product_and_Architecture_Requirements.md`](./RelayGrid_AI_Product_and_Architecture_Requirements.md)
@@ -27,16 +28,17 @@ packages/
   contracts/      ports, DTOs, Zod schemas, event envelope, RBAC roles/permissions, errors
   observability/  pino logger, correlation context, OTel spans, audit sink, clock/id
   domain/         pure logic: RBAC, state machines, load/carrier/availability, matching, negotiation, booking,
-                  shipment tracking + exceptions, integrations + TMS mapping/reconciliation, documents, email
+                  shipment tracking + exceptions, integrations + TMS mapping/reconciliation, documents, email,
+                  drivers + preference learning, messaging, carrier recommendations/offers, appointments
   events/         event envelope builder, in-memory bus, idempotency store, transactional outbox
   ai-gateway/     model routing + fallback, structured-output validation, prompt registry, redaction
   providers/      telephony/email/SMS/maps/compliance interfaces, circuit breaker, no-op adapters
   db/             Drizzle schema, Postgres RLS migrations (incl. double-booking unique index), repository
-  app-core/       in-memory adapters, authorization, and the Phase 1 + Phase 2 services + orchestrator
+  app-core/       in-memory adapters, authorization, and the Phase 1–3 services + orchestrator
 apps/
   api/            NestJS HTTP layer: /v1/{loads,carriers,availability,bookings,dashboard,config,reviews,
-                  integrations,shipments,documents,emails}
-  workflow-worker/ Temporal worker + cover-load, tracking & tracking-exception workflows + client
+                  integrations,shipments,documents,emails,drivers,carrier-preferences,messages,offers,appointments}
+  workflow-worker/ Temporal worker + cover-load, tracking, tracking-exception & appointment-scheduling workflows + client
 ```
 
 ## Phase 1 — broker-side load coverage
@@ -91,6 +93,47 @@ domain logic + guarded services + `/v1/*` surface — with four backend cores:
   never invents transactional facts (§26.7): money-adjacent, low-confidence,
   restricted-domain, and over-limit messages always route to a human before
   anything is sent.
+
+## Phase 3 — carrier dispatcher side
+
+The carrier now self-serves: the platform pushes recommended loads, negotiates the
+carrier side, and schedules facility appointments. Same architecture as Phases 1–2
+— pure domain logic + guarded services + `/v1/*` surface — with five backend cores:
+
+- **Driver profiles & assignment gate (§10.4).** A driver belongs to a carrier and
+  carries the safety-critical facts an autonomous assignment must respect — license
+  verification, tracking consent, hours-of-service, home-time. `assessDriverAssignment`
+  is deterministic: any failing gate makes the assignment ineligible for autonomy, and
+  `DriverService.assign` **raises a human review rather than forcing it**. A model
+  never overrides these gates.
+- **Carrier preference learning (§10.5).** Preferences come from three sources —
+  entered explicitly, extracted from a conversation, or inferred from accepted/rejected
+  loads — each with a **sample-size-damped confidence**. Explicit preferences take
+  effect immediately; inferred ones auto-apply only when confident, otherwise route to
+  a human confirmation, and a tenant can disable inferred learning entirely. Every
+  change is versioned for the preference history.
+- **SMS / WhatsApp messaging platform (§17).** Two-way carrier messaging across
+  channels with the §17.3 compliance controls as **deterministic gates**: consent
+  tracking, opt-out keywords (an inbound `STOP` blocks the next send), and quiet hours
+  (a send is deferred). Templates, quick replies, rich links, and delivery receipts are
+  supported; like the email agent, money-adjacent or low-confidence content always
+  routes to a human (§26.7). The live provider send is a seam (deferred, like telephony).
+- **Recommendations, offers & carrier negotiation (§13/§18).** `rankLoadsForCarrier`
+  **reuses the deterministic matching scorer** to rank open loads for a carrier's truck;
+  a carrier counter is processed by the **same `decideCounter` policy** the broker side
+  uses — accepted within authority, escalated to a human above it. No new rate math, no
+  model-invented rates.
+- **Appointment scheduling (§21).** Requests move through the §21.3 status machine
+  across scheduling channels (§21.1). For portals without an API the platform may use
+  browser automation (§21.4) — but an **uncertain automation result never self-confirms**;
+  `decideAppointmentOutcome` routes it to `requires_human_review`. The Playwright worker
+  + credential vault that drives portals is a deferred seam, mirrored by the durable
+  `appointmentSchedulingWorkflow`.
+
+A tenant-scoped `GET /v1/dashboard/carrier` (spec §41.2) surfaces available trucks,
+recommended loads, offers, negotiations, booked shipments, driver assignments,
+tracking, documents, and preferences — the data the deferred mobile-first carrier
+portal renders.
 
 ## The Phase 0 reference flow
 
@@ -179,14 +222,31 @@ curl -s -X POST http://localhost:3000/v1/ping \
 | Email agent: threading, classification, automation controls (§16) | `packages/domain/email.ts` + `EmailService`; `email.test.ts`, `email-service.test.ts` |
 | No invented transactional facts across email/documents (§26.7) | money-adjacent/low-confidence routing to human review; proven in unit + smoke tests |
 
-Run the whole flow: `pnpm test` (197 tests) and, against a running API,
-`pnpm smoke` (65 HTTP checks incl. the double-booking `409`, idempotent TMS webhook
-sync + reconciliation, shipment exception detect/resolve, and PoD → `pod_received`).
+## How Phase 3 satisfies the §42 Phase 3 goals
 
-## Next: Phase 3 — carrier dispatcher side
+| Goal | Where |
+|---|---|
+| Carrier onboarding: driver profiles (§10.4) + assignment gate | `packages/domain/driver.ts` + `DriverService`; `driver.test.ts`, `dispatcher.test.ts` |
+| Preference learning: explicit/inferred/extracted, confidence, human confirm, versioning (§10.5) | `packages/domain/carrier-preference.ts` + `CarrierPreferenceService`; `carrier-preference.test.ts`, `dispatcher.test.ts` |
+| SMS/WhatsApp messaging: consent, opt-out, quiet hours, templates, receipts (§17) | `packages/domain/messaging.ts` + `MessagingService`; `messaging.test.ts`, `dispatcher.test.ts` |
+| Load recommendations + offers + carrier-initiated negotiation (§13/§18) | `packages/domain/recommendation.ts` + `CarrierRecommendationService` (reuses matching + `decideCounter`); `recommendation.test.ts`, `dispatcher.test.ts` |
+| Driver assignment workflow (§10.4) | `DriverService.assign` — deterministic gate, ineligible → human review |
+| Appointment scheduling incl. browser-automation uncertainty → review (§21) | `packages/domain/appointment.ts` + `AppointmentService` + `appointmentSchedulingWorkflow`; `appointment.test.ts`, `dispatcher.test.ts` |
+| Carrier dashboard / mobile UX read surface (§41.2) | `GET /v1/dashboard/carrier` |
+| No invented transactional facts across messaging/offers (§26.7) | consent/opt-out/money-adjacent gating + carrier negotiation policy; proven in unit + smoke tests |
 
-The carrier portal + mobile UX, the SMS/WhatsApp messaging platform, load
-recommendations and carrier-initiated negotiation, and appointment scheduling with
-browser automation. Plus the deferred UI/infrastructure surfaces from Phases 1–2:
-the `apps/web` dashboards/timeline/inbox, live telephony `voice-service`, real
-IMAP/OAuth mail + object storage, and durable execution against a Temporal cluster.
+Run the whole flow: `pnpm test` (252 tests) and, against a running API,
+`pnpm smoke` (88 HTTP checks incl. the double-booking `409`, idempotent TMS webhook
+sync + reconciliation, shipment exception detect/resolve, PoD → `pod_received`, the
+driver-assignment safety gate, SMS opt-out block + money-adjacent hold, carrier offer
+accept-vs-escalate, and the uncertain-portal appointment → human review).
+
+## Next: Phases 4–5 — marketplace & enterprise
+
+The two-sided marketplace (shared match graph, automated negotiation, relationship
+memory, fraud scoring, re-cover automation) and the enterprise platform (SSO/SCIM,
+EDI, advanced RBAC, multi-region DR). Plus the deferred UI/infrastructure surfaces
+from Phases 1–3: the `apps/web` dashboards/timeline/inbox + mobile-first carrier
+portal, live telephony `voice-service` and SMS/WhatsApp providers, real IMAP/OAuth
+mail + object storage, Playwright browser-automation workers + credential vault, and
+durable execution against a Temporal cluster.

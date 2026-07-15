@@ -53,6 +53,11 @@ export const PERMISSIONS = [
   'tracking:manage',
   'documents:manage',
   'email:manage',
+  // Phase 3 permissions (carrier dispatcher side)
+  'drivers:manage',
+  'messaging:manage',
+  'appointments:manage',
+  'carrier_portal:read',
   // Phase 0 reference-flow permissions
   'ping:create',
   'ping:read',

@@ -25,6 +25,14 @@ const AGENT_ACTIONS = new Set([
   'shipment.exception',
   'document.classify',
   'email.process',
+  // Phase 3 autonomous activity — carrier dispatcher side
+  'driver.assign',
+  'message.send',
+  'recommendation.generate',
+  'offer.send',
+  'offer.counter',
+  'appointment.schedule',
+  'preference.infer',
 ]);
 
 /**
@@ -85,6 +93,37 @@ export class DashboardController {
       requestedAt: r.requestedAt,
       context: r.context,
     }));
+  }
+
+  /**
+   * Carrier dashboard read surface (spec §41.2 / plan Phase 3 Epic 3.6). The
+   * tenant-scoped data the (deferred) mobile-first carrier portal renders:
+   * available trucks, recommended loads, offers, negotiations, booked shipments,
+   * driver assignments, tracking, documents, and preferences.
+   */
+  @Get('carrier')
+  @RequirePermission('carrier_portal:read')
+  async carrier(@Req() req: AuthedRequest) {
+    const ctx = req.ctx!;
+    const availability = await this.app.ports.availability.list(ctx);
+    const loads = await this.app.loadService.list(ctx);
+    const offers = await this.app.ports.offers.list(ctx);
+    const shipments = await this.app.ports.shipments.list(ctx);
+    const drivers = await this.app.ports.drivers.list(ctx);
+    const documents = await this.app.ports.documents.list(ctx);
+    const preferences = await this.app.ports.preferences.list(ctx);
+
+    return {
+      availableTrucks: availability.filter((a) => a.status === 'available').length,
+      recommendedLoads: loads.filter((l) => ['open', 'matching', 'sourcing', 'negotiating'].includes(l.status)).length,
+      offers: offers.length,
+      activeNegotiations: offers.filter((o) => o.status === 'countered').length,
+      bookedShipments: shipments.length,
+      driverAssignments: drivers.filter((d) => d.assignedTruckId).length,
+      activeTracking: shipments.filter((s) => !['delivered', 'pod_received', 'closed'].includes(s.status)).length,
+      documents: documents.length,
+      preferences: preferences.filter((p) => p.status === 'active' || p.status === 'confirmed').length,
+    };
   }
 
   /** Recent autonomous agent activity feed (spec §41.1) derived from the audit log. */

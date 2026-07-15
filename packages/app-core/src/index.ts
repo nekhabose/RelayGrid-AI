@@ -22,4 +22,10 @@ export * from './tms-sync-service';
 export * from './tracking-service';
 export * from './document-service';
 export * from './email-service';
+// Phase 3 — carrier dispatcher side
+export * from './driver-service';
+export * from './carrier-preference-service';
+export * from './messaging-service';
+export * from './carrier-recommendation-service';
+export * from './appointment-service';
 export * from './application';

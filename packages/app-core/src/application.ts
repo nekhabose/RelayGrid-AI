@@ -10,14 +10,19 @@ import type {
   WorkflowClient,
 } from '@relaygrid/contracts';
 import type {
+  Appointment,
   BrokerConfig,
   Carrier,
+  CarrierOffer,
+  CarrierPreference,
   DocumentRecord,
+  Driver,
   EmailMessage,
   ExceptionCase,
   Integration,
   IntegrationCall,
   Load,
+  Message,
   Ping,
   ReviewRequest,
   Shipment,
@@ -51,6 +56,11 @@ import { TmsSyncService, type TmsLink } from './tms-sync-service';
 import { TrackingService } from './tracking-service';
 import { DocumentService } from './document-service';
 import { EmailService } from './email-service';
+import { DriverService } from './driver-service';
+import { CarrierPreferenceService } from './carrier-preference-service';
+import { MessagingService } from './messaging-service';
+import { CarrierRecommendationService } from './carrier-recommendation-service';
+import { AppointmentService } from './appointment-service';
 import type { RequestContext } from '@relaygrid/contracts';
 import type { ServiceDeps } from './service-context';
 
@@ -77,6 +87,11 @@ export interface Application {
   trackingService: TrackingService;
   documentService: DocumentService;
   emailService: EmailService;
+  driverService: DriverService;
+  carrierPreferenceService: CarrierPreferenceService;
+  messagingService: MessagingService;
+  carrierRecommendationService: CarrierRecommendationService;
+  appointmentService: AppointmentService;
   ports: {
     pings: Repository<Ping>;
     loads: MutableRepository<Load>;
@@ -93,6 +108,11 @@ export interface Application {
     exceptions: MutableRepository<ExceptionCase>;
     documents: MutableRepository<DocumentRecord>;
     emails: MutableRepository<EmailMessage>;
+    drivers: MutableRepository<Driver>;
+    preferences: MutableRepository<CarrierPreference>;
+    messages: MutableRepository<Message>;
+    offers: MutableRepository<CarrierOffer>;
+    appointments: MutableRepository<Appointment>;
     events: EventBus;
     workflows: WorkflowClient;
     audit: AuditSink;
@@ -122,6 +142,11 @@ export interface BuildOptions {
   exceptions?: MutableRepository<ExceptionCase>;
   documents?: MutableRepository<DocumentRecord>;
   emails?: MutableRepository<EmailMessage>;
+  drivers?: MutableRepository<Driver>;
+  preferences?: MutableRepository<CarrierPreference>;
+  messages?: MutableRepository<Message>;
+  offers?: MutableRepository<CarrierOffer>;
+  appointments?: MutableRepository<Appointment>;
   /** Auto-start shipment tracking when a booking is confirmed (default true). */
   autoStartTracking?: boolean;
   events?: EventBus;
@@ -154,6 +179,11 @@ export function buildApplication(options: BuildOptions = {}): Application {
   const exceptions = options.exceptions ?? new InMemoryStore<ExceptionCase>();
   const documents = options.documents ?? new InMemoryStore<DocumentRecord>();
   const emails = options.emails ?? new InMemoryStore<EmailMessage>();
+  const drivers = options.drivers ?? new InMemoryStore<Driver>();
+  const preferences = options.preferences ?? new InMemoryStore<CarrierPreference>();
+  const messages = options.messages ?? new InMemoryStore<Message>();
+  const offers = options.offers ?? new InMemoryStore<CarrierOffer>();
+  const appointments = options.appointments ?? new InMemoryStore<Appointment>();
 
   const base: ServiceDeps = { events, workflows, audit, idempotency, ids, clock, logger };
 
@@ -192,6 +222,20 @@ export function buildApplication(options: BuildOptions = {}): Application {
     integrationService,
     reviewService,
   });
+
+  // Phase 3 services — carrier dispatcher side.
+  const driverService = new DriverService({ ...base, drivers, reviews: reviewService });
+  const carrierPreferenceService = new CarrierPreferenceService({ ...base, preferences });
+  const messagingService = new MessagingService({ ...base, messages });
+  const carrierRecommendationService = new CarrierRecommendationService({
+    ...base,
+    offers,
+    loads,
+    carriers,
+    availability,
+    reviews: reviewService,
+  });
+  const appointmentService = new AppointmentService({ ...base, appointments, reviews: reviewService });
 
   // Event-driven tracking handoff (spec §19.1 step 14): a confirmed booking starts
   // a shipment. Reconstructs a system context from the event envelope so tracking
@@ -239,6 +283,11 @@ export function buildApplication(options: BuildOptions = {}): Application {
     trackingService,
     documentService,
     emailService,
+    driverService,
+    carrierPreferenceService,
+    messagingService,
+    carrierRecommendationService,
+    appointmentService,
     ports: {
       pings,
       loads,
@@ -255,6 +304,11 @@ export function buildApplication(options: BuildOptions = {}): Application {
       exceptions,
       documents,
       emails,
+      drivers,
+      preferences,
+      messages,
+      offers,
+      appointments,
       events,
       workflows,
       audit,

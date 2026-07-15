@@ -1,6 +1,6 @@
 import { proxyActivities, defineSignal, setHandler, condition } from '@temporalio/workflow';
 import type * as activities from './activities';
-import type { CoverLoadInput, TrackingExceptionInput } from './activities';
+import type { AppointmentSchedulingInput, CoverLoadInput, TrackingExceptionInput } from './activities';
 
 /**
  * Activity proxy with a retry policy. All external work goes through activities
@@ -20,6 +20,9 @@ const {
   notifyBroker,
   rescheduleAppointment,
   closeOrEscalateCase,
+  submitAppointmentRequest,
+  attemptScheduling,
+  raiseAppointmentReview,
 } = proxyActivities<typeof activities>({
   startToCloseTimeout: '30 seconds',
   retry: { maximumAttempts: 5, initialInterval: '1 second', backoffCoefficient: 2 },
@@ -132,4 +135,32 @@ export async function trackingExceptionWorkflow(
   const resolved = driver.reached || dispatcher.reached;
   const outcome = await closeOrEscalateCase({ ...input, resolved });
   return { caseId: input.caseId, status: outcome.status };
+}
+
+export interface AppointmentSchedulingResult {
+  appointmentId: string;
+  status: 'confirmed' | 'awaiting_facility' | 'requires_human_review' | 'failed';
+  reviewId: string | null;
+}
+
+/**
+ * The appointment-scheduling workflow (spec §21 / plan Phase 3 Epic 3.5): submit
+ * the request (via API/EDI or the deferred Playwright browser-automation worker,
+ * §21.4) → resolve the attempt → raise a human review when the result is
+ * uncertain. Durable and retryable; an uncertain portal automation NEVER
+ * self-confirms — it escalates to a person (§26.8).
+ */
+export async function appointmentSchedulingWorkflow(
+  input: AppointmentSchedulingInput,
+): Promise<AppointmentSchedulingResult> {
+  const submission = await submitAppointmentRequest(input);
+  if (!submission.submitted) {
+    return { appointmentId: input.appointmentId, status: 'failed', reviewId: null };
+  }
+  const attempt = await attemptScheduling(input);
+  if (attempt.outcome === 'requires_human_review') {
+    const review = await raiseAppointmentReview(input);
+    return { appointmentId: input.appointmentId, status: 'requires_human_review', reviewId: review.reviewId };
+  }
+  return { appointmentId: input.appointmentId, status: attempt.outcome, reviewId: null };
 }

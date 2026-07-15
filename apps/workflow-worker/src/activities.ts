@@ -121,3 +121,44 @@ export async function closeOrEscalateCase(
 ): Promise<{ status: 'resolved' | 'escalated' }> {
   return { status: _input.resolved ? 'resolved' : 'escalated' };
 }
+
+// --- Appointment-scheduling workflow activities (spec §21 / plan Phase 3 Epic 3.5) ---
+
+export interface AppointmentSchedulingInput {
+  tenantId: string;
+  appointmentId: string;
+  loadId: string;
+  schedulingChannel: string;
+  correlationId: string;
+}
+
+/**
+ * Step 1: submit the scheduling request (delegates to AppointmentService.request).
+ * For an API/EDI facility this is a direct call; for a portal-without-API it hands
+ * the job to the Playwright browser-automation worker seam (§21.4) — the credential
+ * vault + screenshot-evidence worker that this environment can't host.
+ */
+export async function submitAppointmentRequest(
+  input: AppointmentSchedulingInput,
+): Promise<{ submitted: boolean }> {
+  return { submitted: Boolean(input.appointmentId) };
+}
+
+/**
+ * Step 2: resolve the attempt (delegates to AppointmentService.submitAttempt —
+ * `decideAppointmentOutcome` is deterministic, §21.3/§21.4). An uncertain
+ * browser-automation result returns `requires_human_review` rather than
+ * self-confirming.
+ */
+export async function attemptScheduling(
+  _input: AppointmentSchedulingInput,
+): Promise<{ outcome: 'confirmed' | 'awaiting_facility' | 'requires_human_review' | 'failed' }> {
+  return { outcome: 'awaiting_facility' };
+}
+
+/** Step 3: raise a human review for an uncertain result (delegates to ReviewService). */
+export async function raiseAppointmentReview(
+  _input: AppointmentSchedulingInput,
+): Promise<{ reviewId: string | null }> {
+  return { reviewId: null };
+}
