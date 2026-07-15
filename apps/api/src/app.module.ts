@@ -7,6 +7,11 @@ import { RbacGuard } from './common/rbac.guard';
 import { DomainExceptionFilter } from './common/domain-exception.filter';
 import { HealthController } from './health/health.controller';
 import { PingController } from './ping/ping.controller';
+import { LoadsController } from './loads/loads.controller';
+import { CarriersController } from './carriers/carriers.controller';
+import { AvailabilityController } from './availability/availability.controller';
+import { BookingsController } from './bookings/bookings.controller';
+import { DashboardController } from './dashboard/dashboard.controller';
 
 @Module({})
 export class AppModule {
@@ -14,7 +19,15 @@ export class AppModule {
   static forRoot(app: Application): DynamicModule {
     return {
       module: AppModule,
-      controllers: [HealthController, PingController],
+      controllers: [
+        HealthController,
+        PingController,
+        LoadsController,
+        CarriersController,
+        AvailabilityController,
+        BookingsController,
+        DashboardController,
+      ],
       providers: [
         { provide: APP_TOKEN, useValue: app },
         AuthGuard,

@@ -14,18 +14,18 @@ import type { ApiConfig } from './config';
 export function composeApplication(config: ApiConfig): Application {
   const logger = createLogger({ level: config.logLevel, base: { service: 'relaygrid-api' } });
 
-  let repository: Repository<Ping> | undefined;
+  let pings: Repository<Ping> | undefined;
   if (config.repositoryBackend === 'postgres') {
     // The Pool connects lazily, so importing this in memory mode is inert.
-    repository = new PgPingRepository(createPool(config.databaseUrl));
+    pings = new PgPingRepository(createPool(config.databaseUrl));
     logger.info('using postgres repository backend');
   }
 
   if (config.workflowBackend === 'temporal') {
     logger.warn(
-      'WORKFLOW_BACKEND=temporal is served by the workflow-worker app; the API uses the in-memory client in Phase 0',
+      'WORKFLOW_BACKEND=temporal is served by the workflow-worker app; the API uses the in-memory client in Phase 1',
     );
   }
 
-  return buildApplication({ logger, repository });
+  return buildApplication({ logger, pings });
 }

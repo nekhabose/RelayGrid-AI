@@ -16,6 +16,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@relaygrid/contracts": "workspace:*"
+    "@relaygrid/contracts": "workspace:*",
+    "zod": "^3.24.1"
   }
 }

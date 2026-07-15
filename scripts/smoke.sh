@@ -63,6 +63,78 @@ check "cross-tenant read -> 404"    "404" "$(status GET "/v1/ping/$PING_ID" "$TO
 # Tenant isolation: header/token mismatch rejected.
 check "x-tenant-id mismatch -> 403" "403" "$(status GET "/v1/ping/$PING_ID" "$TOKEN_A" '' 'x-tenant-id: tenant-b')"
 
+# ---------------------------------------------------------------------------
+# Phase 1 — broker-side load coverage over HTTP.
+# ---------------------------------------------------------------------------
+echo "Phase 1 freight coverage flow"
+
+# Portable ISO timestamps relative to now (node is a required dev dependency).
+iso() { node -e "console.log(new Date(Date.now()+($1)).toISOString())"; }
+POSTED=$(iso "-5*60*1000"); EXPIRES=$(iso "6*3600*1000")
+AV_FROM=$(iso "-3600*1000"); AV_UNTIL=$(iso "2*24*3600*1000")
+PK_START=$(iso "24*3600*1000"); PK_END=$(iso "36*3600*1000")
+DL_START=$(iso "72*3600*1000"); DL_END=$(iso "80*3600*1000")
+
+jpost() { # path token body [idem-key]
+  local args=(-s -X POST "$BASE$1" -H "authorization: Bearer $2" -H 'content-type: application/json' -d "$3")
+  [ -n "${4:-}" ] && args+=(-H "idempotency-key: $4")
+  curl "${args[@]}"
+}
+field() { printf '%s' "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p"; }
+
+# 1. Carrier + 2. availability + 3. load.
+CARRIER=$(jpost /v1/carriers "$TOKEN_A" '{"legalName":"Acme Trucking","mcNumber":"123456","equipmentTypes":["dry_van"],"operatingStates":["IL","TX"],"preferred":true}' car-1)
+CARRIER_ID=$(field "$CARRIER" carrierId)
+check "carrier created"             "yes" "$([ -n "$CARRIER_ID" ] && echo yes || echo no)"
+
+AVAIL=$(jpost /v1/availability "$TOKEN_A" "{\"carrierId\":\"$CARRIER_ID\",\"equipment\":\"dry_van\",\"originCity\":\"Chicago\",\"originState\":\"IL\",\"lat\":41.9,\"lng\":-87.7,\"availableFrom\":\"$AV_FROM\",\"availableUntil\":\"$AV_UNTIL\",\"postedAt\":\"$POSTED\",\"expiresAt\":\"$EXPIRES\"}" av-1)
+AVAIL_ID=$(field "$AVAIL" availabilityId)
+check "availability posted"         "yes" "$([ -n "$AVAIL_ID" ] && echo yes || echo no)"
+
+load_body() { cat <<JSON
+{"reference":"$1","equipment":"dry_van","commodity":"palletized freight","weightLbs":40000,
+ "pickup":{"city":"Chicago","state":"IL","lat":41.85,"lng":-87.65,"windowStart":"$PK_START","windowEnd":"$PK_END"},
+ "delivery":{"city":"Dallas","state":"TX","lat":32.78,"lng":-96.8,"windowStart":"$DL_START","windowEnd":"$DL_END"},
+ "targetRateUsd":1800,"maxRateUsd":2400}
+JSON
+}
+mk_negotiating_load() { # reference idem
+  local resp id; resp=$(jpost /v1/loads "$TOKEN_A" "$(load_body "$1")" "$2")
+  id=$(field "$resp" loadId)
+  for st in validating open matching sourcing negotiating; do
+    status POST "/v1/loads/$id/transition" "$TOKEN_A" "{\"to\":\"$st\"}" >/dev/null
+  done
+  printf '%s' "$id"
+}
+LOAD_ID=$(mk_negotiating_load REF-100 load-1)
+check "load created & negotiating"  "yes" "$([ -n "$LOAD_ID" ] && echo yes || echo no)"
+
+# 5. Matching returns the eligible carrier.
+check "matching -> 200"             "200" "$(status POST "/v1/loads/$LOAD_ID/matches" "$TOKEN_A")"
+
+# 6. Book the truck.
+book_body() { printf '{"loadId":"%s","availabilityId":"%s","carrierId":"%s","carrierName":"Acme","carrierMc":"123456","brokerName":"RelayGrid","agreedRateUsd":2000}' "$1" "$AVAIL_ID" "$CARRIER_ID"; }
+BOOK=$(jpost /v1/bookings "$TOKEN_A" "$(book_body "$LOAD_ID")" book-1)
+BOOKING_ID=$(field "$BOOK" bookingId)
+check "booking confirmed"           "yes" "$([ -n "$BOOKING_ID" ] && echo yes || echo no)"
+
+# 6b. Idempotent replay of the same booking -> replayed, no new booking.
+REBOOK=$(jpost /v1/bookings "$TOKEN_A" "$(book_body "$LOAD_ID")" book-1)
+check "booking replay is idempotent" "true" "$(printf '%s' "$REBOOK" | sed -n 's/.*"replayed":\([a-z]*\).*/\1/p')"
+
+# 7. Double-booking is impossible: a second load booking the SAME truck -> 409.
+LOAD2_ID=$(mk_negotiating_load REF-200 load-2)
+check "double-book same truck -> 409" "409" "$(status POST /v1/bookings "$TOKEN_A" "$(book_body "$LOAD2_ID")" book-2)"
+
+# 8. Dashboard reflects the booking; audit log is populated.
+DASH=$(curl -s "$BASE/v1/dashboard" -H "authorization: Bearer $TOKEN_A")
+check "dashboard books >= 1"        "1" "$(printf '%s' "$DASH" | sed -n 's/.*"bookedLoads":\([0-9]*\).*/\1/p')"
+
+# 9. Tenant isolation holds for freight resources too.
+check "cross-tenant load read -> 404" "404" "$(status GET "/v1/loads/$LOAD_ID" "$TOKEN_B")"
+# 10. Booking requires the loads:book permission.
+check "driver cannot book -> 403"   "403" "$(status POST /v1/bookings "$TOKEN_DRIVER" "$(book_body "$LOAD_ID")")"
+
 echo "-------------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -15,6 +15,20 @@ Per scoping decisions: **Phase 0 (Foundations) + Phase 1 (Broker load coverage)*
 
 ---
 
+## Execution status
+
+**Legend:** ✅ Done (implemented + tested) · 🟡 Partial (core implemented; noted gaps) · ⬜ Not started
+
+| Phase | Status | Notes |
+|---|---|---|
+| Phase 0 — Foundations | ✅ Done | Production-shaped skeleton; guarded ping flow proven end to end (auth→policy→domain→event→workflow→audit), tenant isolation + idempotency tests. |
+| Phase 1 — Broker load coverage | 🟡 Partial | **Backend correctness core complete and tested** — loads, carriers, availability+freshness, matching, negotiation, and the **double-booking-safe** booking + cover-load workflow all run end to end (`/v1/*` API + smoke test). Remaining: web dashboard UI (`apps/web`), live telephony voice-service, and durable Temporal wave execution against a running cluster. |
+| Phases 2–5 | ⬜ Not started | Strategic outlines only. |
+
+**Verification at a glance (as of this revision):** `pnpm -r build` clean · `pnpm lint` clean · `pnpm test` → **90 passing** (65 domain unit + 25 app-core/infra incl. the double-booking concurrency proof) · `pnpm smoke` → **19/19** HTTP checks incl. the double-booking `409` proven over HTTP.
+
+---
+
 ## Adopted Technology Stack (spec §39, treated as decided)
 
 | Layer | Choice |
@@ -77,7 +91,7 @@ These are non-negotiable and must be present from Phase 1 features onward, not r
 
 ---
 
-# Phase 0 — Foundations (detailed)
+# Phase 0 — Foundations (detailed) — ✅ Done
 
 **Goal:** A production-shaped skeleton on which any feature can be built safely. No end-user freight feature ships here, but every guardrail does.
 
@@ -125,75 +139,92 @@ These are non-negotiable and must be present from Phase 1 features onward, not r
 
 ---
 
-# Phase 1 — Broker-Side Load Coverage (detailed, = spec §42 Phase 1)
+# Phase 1 — Broker-Side Load Coverage (detailed, = spec §42 Phase 1) — 🟡 In progress (backend core complete)
 
 **Goal:** A broker can create/import a load, the system finds qualified carriers, calls them, extracts structured responses, negotiates within limits, escalates to a human, and books exactly one carrier without double-booking — all audited and recoverable. This directly satisfies the §43 MVP acceptance criteria.
 
-### Epic 1.1 — Broker onboarding & configuration (spec §9)
+### Phase 1 epic status
+
+| Epic | Status | Delivered |
+|---|---|---|
+| 1.1 Broker onboarding & config | 🟡 Partial | `packages/domain/broker-config.ts` (operational + agent config, business-hours gate) with tests. Config service/endpoint + channel connection: not yet. |
+| 1.2 Carrier database | ✅ Done | `Carrier` domain + `CarrierService` (manual + CSV import) + `/v1/carriers*` + tests. |
+| 1.3 Load management | ✅ Done | `Load` domain (validation §11.3, versioning §11.5, lifecycle state machine §11.4) + `LoadService` + `/v1/loads*` + tests. |
+| 1.4 Truck availability | ✅ Done | `TruckAvailability` domain incl. **freshness §12.4** (expiry, dedupe newest-wins, no-book-on-stale) + `AvailabilityService` + `/v1/availability*` + tests. |
+| 1.5 Matching engine | ✅ Done | Deterministic hard-constraint + soft-scoring pipeline (§13) + `MatchingService` + `/v1/loads/:id/matches` + tests. LLM explanation is an injectable hook (never affects rank). |
+| 1.6 Outreach orchestration | 🟡 Partial | Contact protections/waves/stop-conditions (§14.3–14.4) in domain + tests, exercised by the orchestrator. Durable Temporal wave loop: activity seam scaffolded, not yet run against a cluster. |
+| 1.7 Outbound voice agent | 🟡 Partial (scaffold) | Structured call-extraction schema + outcome taxonomy (§15.6/§26.3) via the ai-gateway. Telephony `voice-service` app not yet built; a `CarrierResponder` seam stands in for the orchestrator/tests. |
+| 1.8 Negotiation engine | ✅ Done | State machine + rule-based policy (§18.1/§18.3 — LLM proposes, policy decides) + `NegotiationService` with full §18.5 audit + tests. |
+| 1.9 Human-in-the-loop | 🟡 Partial | Escalation triggers (§24.1) + approval-queue `ReviewRequest` (§24.3) in domain; orchestrator raises reviews; Temporal approval **signal** wired. Operator workspace UI deferred (no `apps/web` yet). |
+| 1.10 Booking & rate confirmation | ✅ Done | **Double-booking-safe** booking (§45.2): idempotency + exclusive reservation lock + unique booking constraint + optimistic version. `BookingService` + `/v1/bookings` + DB unique index + concurrency test proving exactly-one. |
+| 1.11 Cover-load workflow | ✅ Done | `CoverLoadOrchestrator` ties 1.5→1.10, tested end to end; Temporal `coverLoadWorkflow` (durable, retryable, human-signal-aware). |
+| 1.12 Broker dashboard & audit | 🟡 Partial | Read APIs `/v1/dashboard` (open/booked loads, status breakdown) + `/v1/dashboard/audit` (immutable log browse). Web UI deferred. |
+
+### Epic 1.1 — Broker onboarding & configuration (spec §9) — 🟡 Partial
 - Brokerage profile (§9.1), operational config (§9.2: max rate, min margin, preferred/blocked carriers, approval thresholds), agent config (§9.4: voice, disclosure, max autonomous negotiation amount, business hours).
 - Connect communication channels (§9.3) via provider abstractions.
 - **Modules:** `identity`, `integrations`. **Data:** broker profile, policy, agent-config tables.
 
-### Epic 1.2 — Carrier database (spec §10.1–10.3)
+### Epic 1.2 — Carrier database (spec §10.1–10.3) — ✅ Done
 - Carrier profile, equipment profile, operating profile, contacts, drivers, trucks, trailers.
 - Manual entry + CSV import to start.
 - **Module:** `carriers`.
 
-### Epic 1.3 — Load management (spec §11)
+### Epic 1.3 — Load management (spec §11) — ✅ Done
 - Load creation via **manual entry + internal API + CSV** (defer TMS/EDI/load-board to Phase 2).
 - Full §11.2 field model (identity/pickup/delivery/freight/commercial/operational).
 - Load validation (§11.3), lifecycle state machine (§11.4), and versioning (§11.5 — new version, author, source, changed fields, prev/new values, reason).
 - **Module:** `loads`. State machine lives in `packages/domain`, unit-tested exhaustively.
 
-### Epic 1.4 — Truck availability (spec §12)
+### Epic 1.4 — Truck availability (spec §12) — ✅ Done
 - Availability entry via portal + API to start; full field model (§12.2); state machine (§12.3).
 - **Freshness rules (§12.4) are safety-critical:** expiration timestamps, dedup, newest-supersedes, and **no autonomous booking on stale availability** — reconfirmation required beyond tenant-configured age.
 - **Module:** `availability`.
 
-### Epic 1.5 — Matching engine (spec §13)
+### Epic 1.5 — Matching engine (spec §13) — ✅ Done
 - Ten-stage pipeline (§13.1): candidate retrieval → hard-constraint filter → feasibility (PostGIS distance/ETA) → risk → commercial → preference → relationship → rank → explanation → outreach-eligibility.
 - Hard constraints (§13.2) reject definitively; soft signals (§13.3) rank. Tenant-specific weights.
 - Output includes score, rank, rejection reasons, score components, recommended offer, deadhead, ETA, confidence, risk flags (§13.4) — **explanations are mandatory** (§4.7).
 - SLOs (§13.5): candidates < 2s, ranked < 5s.
 - **Module:** `matching`. Deterministic scoring in `packages/domain` (unit-tested); LLM used only for natural-language *explanation* generation via structured output.
 
-### Epic 1.6 — Outreach orchestration (spec §14)
+### Epic 1.6 — Outreach orchestration (spec §14) — 🟡 Partial
 - Campaign model (§14.1), wave strategy (§14.2), **contact protections (§14.3 — no duplicate/blocked/opted-out/off-hours contact, no simultaneous negotiation for one truck)**, stop conditions (§14.4).
 - Runs as a **Temporal workflow** so waves, retries, and waits are durable.
 - **Module:** `outreach`.
 
-### Epic 1.7 — Outbound voice agent (spec §15)
+### Epic 1.7 — Outbound voice agent (spec §15) — 🟡 Partial (scaffold)
 - `voice-service`: outbound sourcing/negotiation calls via Vapi/LiveKit + Twilio behind the telephony abstraction.
 - Streaming ASR/TTS, barge-in, VAD, latency targets (§15.5: first response < 1.5s).
 - Conversation flow (§15.4): identify → intent → context → confirm critical details → execute approved tools → summarize → record commitments → follow-up → transfer on low confidence; AI disclosure per config.
 - **Structured call extraction** (§26.3): outcome taxonomy (§15.6), rate/date/entity extraction — all schema-validated; the agent may **never invent** load, rate, appointment, or authority facts (§26.7).
 - **Module/app:** `voice-service` + `ai-gateway` tools.
 
-### Epic 1.8 — Negotiation engine (spec §18)
+### Epic 1.8 — Negotiation engine (spec §18) — ✅ Done
 - State machine (§18.1) and inputs (§18.2) in `packages/domain`.
 - Rule-based policy controls first (§18.3: opening offer, max autonomous increment, max counters, approval threshold) — LLM proposes, deterministic policy decides.
 - **Concurrency controls (§18.4) are the anti-double-booking core:** transactions, optimistic locking, version numbers, idempotency keys, reservation locks, unique booking constraints.
 - Full negotiation audit (§18.5).
 - **Module:** `negotiation`.
 
-### Epic 1.9 — Human-in-the-loop (spec §24)
+### Epic 1.9 — Human-in-the-loop (spec §24) — 🟡 Partial
 - Escalation triggers (§24.1: rate exceeds authority, low confidence, verification fail, ambiguity, tool failure).
 - **Operator workspace** (§24.2): live call state, transcript, summary, identified caller, load, carrier, availability, negotiation history, risk alerts, suggested response, tool history, transfer/override controls.
 - **Approval queue** (§24.3): rate approval, high-risk booking, autonomous-action override.
 - Implemented as Temporal **signals** (workflow waits for human decision) + realtime UI over SSE/WebSocket.
 - **Module:** `review`; **UI:** `apps/web`.
 
-### Epic 1.10 — Booking & rate confirmation (spec §19)
+### Epic 1.10 — Booking & rate confirmation (spec §19) — ✅ Done
 - 14-step booking workflow (§19.1) as a Temporal workflow: validate eligibility/availability/load/rate → **temporary reservation** → driver/equipment details → approval-if-required → generate rate confirmation → obtain acceptance → **transactional confirm** → stop outreach → notify → start tracking.
 - Reservation semantics (§19.2: configurable expiration, exclusive mode, auto-release, conflict detection).
 - Rate confirmation document (§19.3) + acceptance methods (§19.4: e-sign, email, SMS link).
 - **Double-booking is prevented by DB unique constraint + reservation lock + version check + idempotency** (spec §45.2). This is the single most important correctness guarantee of the MVP.
 - **Module:** `booking`.
 
-### Epic 1.11 — Cover-load workflow (spec §27.3)
+### Epic 1.11 — Cover-load workflow (spec §27.3) — ✅ Done
 - The orchestrating Temporal workflow tying 1.5→1.10 together: validate load → generate candidates → outreach wave → await responses → negotiate → reserve → rate confirmation → await acceptance → confirm booking → start tracking. Durable, retryable, cancellable, human-signal-aware.
 
-### Epic 1.12 — Broker dashboard & audit (spec §41.1, §8.6)
+### Epic 1.12 — Broker dashboard & audit (spec §41.1, §8.6) — 🟡 Partial
 - Dashboard: open/uncovered loads, active outreach, active negotiations, suggested carriers, approvals, agent activity, booking metrics.
 - Conversation inbox (§41.3) for calls: transcript, AI summary, outcome, follow-up.
 - Audit browsing UI over the immutable audit log.

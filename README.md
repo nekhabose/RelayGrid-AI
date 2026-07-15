@@ -1,9 +1,11 @@
 # RelayGrid AI
 
-AI-native freight operations and marketplace platform. This repository currently
-implements **Phase 0 — Foundations**: a production-shaped, multi-tenant skeleton
-with every cross-cutting guardrail in place, on which Phase 1 (broker-side load
-coverage) is built. See [`plan.md`](./plan.md) for the full phased roadmap and
+AI-native freight operations and marketplace platform. This repository implements
+**Phase 0 — Foundations** (the production-shaped, multi-tenant skeleton with every
+cross-cutting guardrail) and the **Phase 1 — Broker-side load coverage** backend
+correctness core: loads, carriers, availability + freshness, matching,
+negotiation, and the **double-booking-safe** booking + cover-load workflow. See
+[`plan.md`](./plan.md) for the full phased roadmap and per-epic status, and
 [`RelayGrid_AI_Product_and_Architecture_Requirements.md`](./RelayGrid_AI_Product_and_Architecture_Requirements.md)
 for the source specification.
 
@@ -22,16 +24,36 @@ touching feature code.
 packages/
   contracts/      ports, DTOs, Zod schemas, event envelope, RBAC roles/permissions, errors
   observability/  pino logger, correlation context, OTel spans, audit sink, clock/id
-  domain/         pure logic: RBAC engine, state-machine helper, load lifecycle, Ping aggregate
+  domain/         pure logic: RBAC, state machines, load/carrier/availability, matching, negotiation, booking
   events/         event envelope builder, in-memory bus, idempotency store, transactional outbox
   ai-gateway/     model routing + fallback, structured-output validation, prompt registry, redaction
   providers/      telephony/email/SMS/maps/compliance interfaces, circuit breaker, no-op adapters
-  db/             Drizzle schema, Postgres RLS migration, tenant-scoped repository
-  app-core/       in-memory adapters, authorization policy, the reference application flow
+  db/             Drizzle schema, Postgres RLS migrations (incl. double-booking unique index), repository
+  app-core/       in-memory adapters, authorization, and the Phase 1 services + cover-load orchestrator
 apps/
-  api/            NestJS HTTP layer (auth → tenant → RBAC guards → application services)
-  workflow-worker/ Temporal worker + reference durable workflow + WorkflowClient adapter
+  api/            NestJS HTTP layer: /v1/loads, /v1/carriers, /v1/availability, /v1/bookings, /v1/dashboard
+  workflow-worker/ Temporal worker + cover-load & tracking workflows (human-approval signals) + client
 ```
+
+## Phase 1 — broker-side load coverage
+
+The domain correctness core is implemented as pure, exhaustively unit-tested
+logic in `packages/domain` (state machines, matching math, negotiation policy,
+availability freshness), with application services in `packages/app-core`
+following the Phase 0 `PingService` template (auth → idempotency → domain → repo
+→ event → workflow → audit). The **single most important guarantee** — a truck is
+booked at most once — is enforced by four independent mechanisms and proven by a
+concurrency test that fires two simultaneous bookings for the same truck and
+asserts exactly one wins:
+
+1. idempotency key (a retried request never re-executes),
+2. an exclusive reservation lock (`BookingStore.reserveExclusive`),
+3. a unique booking constraint per truck (`bookings_unique_truck_idx`),
+4. an optimistic version check when flipping availability/load to `booked`.
+
+The `CoverLoadOrchestrator` ties matching → outreach protections → negotiation →
+booking together (spec §27.3) and is exercised end to end; the Temporal
+`coverLoadWorkflow` is its durable, human-signal-aware form.
 
 ## The Phase 0 reference flow
 
@@ -95,9 +117,23 @@ curl -s -X POST http://localhost:3000/v1/ping \
 | Structured-output-only AI | `ModelGateway.structured` schema validation; proven in `gateway.test.ts` |
 | Provider abstraction + resilience | `packages/providers` interfaces + `CircuitBreaker` |
 
-## Next: Phase 1
+## How Phase 1 satisfies the §43 MVP acceptance criteria
 
-Broker-side load coverage — onboarding, load management, matching (PostGIS),
-outreach, the outbound voice agent, negotiation, human-in-the-loop, and the
-double-booking-safe booking workflow. The `Ping` aggregate and its flow are the
-template each Phase 1 command service follows.
+| Criterion | Where |
+|---|---|
+| Create/import a load → identify qualified carriers | `LoadService`, `CarrierService` (+ CSV), `MatchingService`; `loads`/`carriers`/`matches` tests |
+| Negotiate within limits (policy decides, not the LLM) | `packages/domain/negotiation.ts` + `NegotiationService`; `negotiation.test.ts` |
+| Human approves an exception | escalation triggers + `ReviewRequest` queue + Temporal approval signal; `cover-load.test.ts` |
+| **Book one carrier with no double-booking** | `BookingService` + `InMemoryBookingStore` + `bookings_unique_truck_idx`; **concurrency proof** in `app-core/booking.test.ts` and over HTTP in `smoke.sh` |
+| No autonomous booking on stale availability | `checkFreshness`/`assertBookableFreshness` (§12.4); `availability.test.ts`, `booking.test.ts` |
+| All actions audited; tenant data isolated; critical actions idempotent | `audit()` on every service; `InMemoryStore`/RLS; idempotency keys throughout |
+| Recoverable, durable orchestration | `CoverLoadOrchestrator` + Temporal `coverLoadWorkflow` |
+
+Run the whole flow: `pnpm test` (90 tests) and, against a running API,
+`pnpm smoke` (19 HTTP checks incl. the double-booking `409`).
+
+## Next: Phase 2 — TMS & tracking
+
+External TMS sync, shipment tracking to delivery with exception handling, the
+email agent, and PoD capture. Plus the deferred Phase 1 surfaces: the `apps/web`
+broker/operator dashboards and the live telephony `voice-service`.

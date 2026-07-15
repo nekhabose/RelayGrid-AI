@@ -37,6 +37,16 @@ export const PERMISSIONS = [
   'users:manage',
   'fraud:review',
   'overrides:perform',
+  // Phase 1 freight permissions
+  'loads:create',
+  'loads:read',
+  'carriers:read',
+  'availability:manage',
+  'matching:run',
+  'negotiation:manage',
+  'bookings:read',
+  'broker_config:manage',
+  'reviews:decide',
   // Phase 0 reference-flow permissions
   'ping:create',
   'ping:read',

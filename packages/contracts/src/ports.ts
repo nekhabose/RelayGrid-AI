@@ -36,6 +36,21 @@ export interface Repository<T extends TenantOwned> {
   list(ctx: RequestContext): Promise<T[]>;
 }
 
+/** An aggregate that carries an optimistic-locking version (spec §18.4). */
+export interface Versioned {
+  version: number;
+}
+
+/**
+ * Tenant-scoped repository that also supports updates with optimistic locking.
+ * `update` rejects with OptimisticLockError when `expectedVersion` no longer
+ * matches the stored row — the concurrency guard behind negotiation and load
+ * state transitions (spec §18.4).
+ */
+export interface MutableRepository<T extends TenantOwned & Versioned> extends Repository<T> {
+  update(ctx: RequestContext, entity: T, expectedVersion: number): Promise<T>;
+}
+
 export interface EventBus {
   publish(event: EventEnvelope): Promise<void>;
   /** In-process subscription for the reference bus; real bus uses SQS consumers. */

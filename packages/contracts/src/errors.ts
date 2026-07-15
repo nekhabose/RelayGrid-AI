@@ -47,3 +47,27 @@ export class TenantIsolationError extends DomainError {
     super(message, 'tenant_isolation');
   }
 }
+
+/** A resource was not found within the caller's tenant. */
+export class NotFoundError extends DomainError {
+  constructor(message = 'Not found') {
+    super(message, 'not_found');
+  }
+}
+
+/**
+ * An optimistic-lock or resource conflict (spec §18.4). Mapped to HTTP 409 so a
+ * concurrent update/booking loser gets a clear, retryable signal.
+ */
+export class ConflictError extends DomainError {
+  constructor(message = 'Conflict') {
+    super(message, 'conflict');
+  }
+}
+
+/** Optimistic version mismatch on a concurrent update (spec §18.4). */
+export class OptimisticLockError extends ConflictError {
+  constructor(message = 'Version conflict; reload and retry') {
+    super(message);
+  }
+}
