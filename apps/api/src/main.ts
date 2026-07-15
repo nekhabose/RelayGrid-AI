@@ -1,22 +1,19 @@
-import 'reflect-metadata';
-import { NestFactory } from '@nestjs/core';
 import { createLogger } from '@relaygrid/observability';
-import { AppModule } from './app.module';
 import { loadConfig } from './config';
-import { composeApplication } from './composition';
+import { createNestApp } from './server';
 
 async function bootstrap(): Promise<void> {
   const config = loadConfig();
   const logger = createLogger({ level: config.logLevel, base: { service: 'relaygrid-api' } });
-  const app = composeApplication(config);
 
-  const nest = await NestFactory.create(AppModule.forRoot(app), { logger: false });
+  const nest = await createNestApp(config);
   await nest.listen(config.port);
 
   logger.info('relaygrid-api listening', {
     port: config.port,
     repositoryBackend: config.repositoryBackend,
     workflowBackend: config.workflowBackend,
+    authMode: config.auth.mode,
   });
 }
 

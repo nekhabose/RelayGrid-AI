@@ -17,6 +17,7 @@
     "migrate": "tsx src/migrate.ts"
   },
   "dependencies": {
+    "@relaygrid/app-core": "workspace:*",
     "@relaygrid/contracts": "workspace:*",
     "@relaygrid/domain": "workspace:*",
     "drizzle-orm": "^0.38.2",

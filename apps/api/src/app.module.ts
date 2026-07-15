@@ -1,9 +1,11 @@
 import { Module, type DynamicModule } from '@nestjs/common';
-import { APP_FILTER } from '@nestjs/core';
+import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import type { Application } from '@relaygrid/app-core';
-import { APP_TOKEN } from './app.tokens';
+import { APP_TOKEN, AUTH_VERIFIER } from './app.tokens';
+import type { ApiConfig } from './config';
 import { AuthGuard } from './common/auth.guard';
 import { RbacGuard } from './common/rbac.guard';
+import { createTokenVerifier } from './common/request-context';
 import { DomainExceptionFilter } from './common/domain-exception.filter';
 import { HealthController } from './health/health.controller';
 import { PingController } from './ping/ping.controller';
@@ -36,8 +38,8 @@ import { SlaController } from './enterprise/sla.controller';
 
 @Module({})
 export class AppModule {
-  /** Bind the composed Application into the DI container. */
-  static forRoot(app: Application): DynamicModule {
+  /** Bind the composed Application + configured auth into the DI container. */
+  static forRoot(app: Application, config: ApiConfig): DynamicModule {
     return {
       module: AppModule,
       controllers: [
@@ -72,8 +74,14 @@ export class AppModule {
       ],
       providers: [
         { provide: APP_TOKEN, useValue: app },
+        { provide: AUTH_VERIFIER, useValue: createTokenVerifier(config.auth) },
         AuthGuard,
         RbacGuard,
+        // Global guards: every route is authenticated (AuthGuard) and RBAC-checked
+        // (RbacGuard) unless it opts out with @Public(). Registration order matters
+        // — AuthGuard runs first so RbacGuard sees req.ctx (Workstream G0.2).
+        { provide: APP_GUARD, useClass: AuthGuard },
+        { provide: APP_GUARD, useClass: RbacGuard },
         { provide: APP_FILTER, useClass: DomainExceptionFilter },
       ],
     };

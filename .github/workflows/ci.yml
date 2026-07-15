@@ -3,11 +3,31 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # Build, lint, unit + Postgres integration tests, and the containerised-
+  # equivalent end-to-end smoke test (Workstream G0.4, exit gate G0 #4).
+  # ---------------------------------------------------------------------------
   build-test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: relaygrid
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/relaygrid
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/relaygrid
+      AUTH_JWT_SECRET: ci-only-hs256-secret-not-a-real-key-0123
     steps:
       - uses: actions/checkout@v4
 
@@ -29,8 +49,101 @@ jobs:
       - name: Lint
         run: pnpm lint
 
-      - name: Unit + integration tests
+      - name: Migrate database (schema + RLS + app role)
+        run: pnpm db:migrate
+
+      - name: Unit + integration tests (incl. Postgres persistence & RLS)
         run: pnpm test
 
-  # Placeholder for the Phase 0 exit-gate smoke test once the API is containerised
-  # in CI. Locally: `pnpm build && node apps/api/dist/main.js & pnpm smoke`.
+      - name: Provision least-privilege app login role
+        # RLS is only enforced against a NON-superuser role (migration 0003 makes
+        # relaygrid_app; here we add a login member for the API to connect as).
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='relaygrid_api') THEN CREATE ROLE relaygrid_api LOGIN PASSWORD 'relaygrid_api' NOSUPERUSER NOBYPASSRLS IN ROLE relaygrid_app; END IF; END \$\$;" \
+            -c "GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO relaygrid_app;"
+
+      - name: Smoke test (API + Postgres, real JWT auth, RLS-enforced)
+        env:
+          REPOSITORY_BACKEND: postgres
+          DATABASE_URL: postgres://relaygrid_api:relaygrid_api@localhost:5432/relaygrid
+          AUTH_MODE: jwt
+          AUTH_JWT_ALG: HS256
+          API_PORT: '3000'
+          NODE_ENV: production
+          # Smoke drives ~280 requests; keep the limiter from throttling the run
+          # (the limiter itself is covered by the edge unit test).
+          RATE_LIMIT_MAX: '100000'
+        run: |
+          node apps/api/dist/main.js > /tmp/api.log 2>&1 &
+          API_PID=$!
+          for i in $(seq 1 30); do curl -sf http://localhost:3000/health >/dev/null && break; sleep 1; done
+          set +e
+          BASE_URL=http://localhost:3000 bash scripts/smoke.sh
+          RC=$?
+          set -e
+          kill $API_PID 2>/dev/null || true
+          if [ $RC -ne 0 ]; then echo '--- api log ---'; cat /tmp/api.log; fi
+          exit $RC
+
+  # ---------------------------------------------------------------------------
+  # Publish API + worker images to GHCR on a tagged release (exit gate G0 #4).
+  # ---------------------------------------------------------------------------
+  publish-images:
+    needs: build-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        app: [api, workflow-worker]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/${{ matrix.app }}/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}/${{ matrix.app }}:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}/${{ matrix.app }}:latest
+
+  # ---------------------------------------------------------------------------
+  # Migration-gated staging deploy on a tagged release (exit gate G0 #4).
+  # `db:migrate` MUST succeed before any image is rolled out. The deploy step is
+  # a thin hook over the target platform; wire STAGING_* secrets to enable it.
+  # ---------------------------------------------------------------------------
+  deploy-staging:
+    needs: publish-images
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Migration gate (must pass before deploy)
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+        run: pnpm db:migrate
+      - name: Deploy released images to staging
+        env:
+          IMAGE_TAG: ${{ github.ref_name }}
+          DEPLOY_WEBHOOK_URL: ${{ secrets.STAGING_DEPLOY_WEBHOOK_URL }}
+          DEPLOY_TOKEN: ${{ secrets.STAGING_DEPLOY_TOKEN }}
+        run: bash scripts/deploy-staging.sh

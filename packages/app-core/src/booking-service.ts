@@ -119,7 +119,7 @@ export class BookingService {
         createdAt: nowIso,
         expiresAt: new Date(nowMs + (input.reservationTtlMs ?? 15 * 60 * 1000)).toISOString(),
       };
-      this.deps.bookings.reserveExclusive(ctx, reservation);
+      await this.deps.bookings.reserveExclusive(ctx, reservation);
       ownReservationId = reservation.id;
       await this.deps.events.publish(
         buildEnvelope(this.deps.ids, this.deps.clock, {
@@ -155,7 +155,7 @@ export class BookingService {
         rateConfirmationId: rateConfirmation.id,
         confirmedAt: nowIso,
       };
-      this.deps.bookings.confirmBooking(ctx, booking);
+      await this.deps.bookings.confirmBooking(ctx, booking);
 
       // Flip availability and load to booked with optimistic version checks.
       await this.deps.availability.update(
@@ -205,9 +205,9 @@ export class BookingService {
       // Release ONLY a lock we took (not a rival's) so the truck can be
       // re-attempted (§19.2). If we never reserved, there is nothing to release.
       if (ownReservationId) {
-        const active = this.deps.bookings.activeReservation(ctx, input.availabilityId);
+        const active = await this.deps.bookings.activeReservation(ctx, input.availabilityId);
         if (active?.id === ownReservationId) {
-          this.deps.bookings.releaseReservation(ctx, input.availabilityId);
+          await this.deps.bookings.releaseReservation(ctx, input.availabilityId);
         }
       }
       await audit(this.deps, ctx, {
@@ -246,6 +246,6 @@ export class BookingService {
 
   async bookingForLoad(ctx: RequestContext, loadId: string): Promise<Booking | null> {
     authorize(ctx, 'bookings:read', ctx.tenantId);
-    return this.deps.bookings.bookingForLoad(ctx, loadId);
+    return await this.deps.bookings.bookingForLoad(ctx, loadId);
   }
 }

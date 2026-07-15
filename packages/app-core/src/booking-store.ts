@@ -14,17 +14,20 @@ import {
  *   - `reserveExclusive` claims a truck; a second active reservation is rejected.
  *   - `confirmBooking` writes the one-and-only booking for that truck.
  *
- * Both operations perform their check-and-set SYNCHRONOUSLY (no `await` between
- * read and write), so even two concurrent booking attempts for the same truck
- * cannot both succeed on Node's single-threaded event loop.
+ * The in-memory implementation performs its check-and-set SYNCHRONOUSLY (no
+ * `await` between read and write inside a method body), so even two concurrent
+ * booking attempts for the same truck cannot both succeed on Node's
+ * single-threaded event loop. The port is async so a durable Postgres adapter
+ * (PgBookingStore) can back it with the equivalent UNIQUE-constraint guarantee
+ * (spec §45.2) — see migrations/0001_phase1_freight.sql.
  */
 export interface BookingStore {
-  reserveExclusive(ctx: RequestContext, reservation: Reservation): Reservation;
-  confirmBooking(ctx: RequestContext, booking: Booking): Booking;
-  releaseReservation(ctx: RequestContext, availabilityId: string): void;
-  activeReservation(ctx: RequestContext, availabilityId: string): Reservation | null;
-  bookingForAvailability(ctx: RequestContext, availabilityId: string): Booking | null;
-  bookingForLoad(ctx: RequestContext, loadId: string): Booking | null;
+  reserveExclusive(ctx: RequestContext, reservation: Reservation): Promise<Reservation>;
+  confirmBooking(ctx: RequestContext, booking: Booking): Promise<Booking>;
+  releaseReservation(ctx: RequestContext, availabilityId: string): Promise<void>;
+  activeReservation(ctx: RequestContext, availabilityId: string): Promise<Reservation | null>;
+  bookingForAvailability(ctx: RequestContext, availabilityId: string): Promise<Booking | null>;
+  bookingForLoad(ctx: RequestContext, loadId: string): Promise<Booking | null>;
 }
 
 export class InMemoryBookingStore implements BookingStore {
@@ -40,7 +43,7 @@ export class InMemoryBookingStore implements BookingStore {
     }
   }
 
-  reserveExclusive(ctx: RequestContext, reservation: Reservation): Reservation {
+  async reserveExclusive(ctx: RequestContext, reservation: Reservation): Promise<Reservation> {
     this.assertTenant(ctx, reservation.tenantId);
     // --- critical section (synchronous) ---
     if (this.bookingByAvailability.has(reservation.availabilityId)) {
@@ -57,7 +60,7 @@ export class InMemoryBookingStore implements BookingStore {
     return reservation;
   }
 
-  confirmBooking(ctx: RequestContext, booking: Booking): Booking {
+  async confirmBooking(ctx: RequestContext, booking: Booking): Promise<Booking> {
     this.assertTenant(ctx, booking.tenantId);
     // --- critical section (synchronous) ---
     if (this.bookingByAvailability.has(booking.availabilityId)) {
@@ -76,7 +79,7 @@ export class InMemoryBookingStore implements BookingStore {
     return booking;
   }
 
-  releaseReservation(ctx: RequestContext, availabilityId: string): void {
+  async releaseReservation(ctx: RequestContext, availabilityId: string): Promise<void> {
     const reservation = this.activeByAvailability.get(availabilityId);
     if (!reservation) return;
     this.assertTenant(ctx, reservation.tenantId);
@@ -84,19 +87,19 @@ export class InMemoryBookingStore implements BookingStore {
     this.activeByAvailability.delete(availabilityId);
   }
 
-  activeReservation(ctx: RequestContext, availabilityId: string): Reservation | null {
+  async activeReservation(ctx: RequestContext, availabilityId: string): Promise<Reservation | null> {
     const reservation = this.activeByAvailability.get(availabilityId);
     if (!reservation || reservation.tenantId !== ctx.tenantId) return null;
     return reservation.status === 'active' ? { ...reservation } : null;
   }
 
-  bookingForAvailability(ctx: RequestContext, availabilityId: string): Booking | null {
+  async bookingForAvailability(ctx: RequestContext, availabilityId: string): Promise<Booking | null> {
     const booking = this.bookingByAvailability.get(availabilityId);
     if (!booking || booking.tenantId !== ctx.tenantId) return null;
     return { ...booking };
   }
 
-  bookingForLoad(ctx: RequestContext, loadId: string): Booking | null {
+  async bookingForLoad(ctx: RequestContext, loadId: string): Promise<Booking | null> {
     for (const booking of this.bookings.values()) {
       if (booking.loadId === loadId && booking.tenantId === ctx.tenantId) return { ...booking };
     }

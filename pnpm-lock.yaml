@@ -132,6 +132,9 @@ importers:
 
   packages/db:
     dependencies:
+      '@relaygrid/app-core':
+        specifier: workspace:*
+        version: link:../app-core
       '@relaygrid/contracts':
         specifier: workspace:*
         version: link:../contracts

@@ -43,6 +43,76 @@ apps/
   workflow-worker/ Temporal worker + cover-load, tracking, tracking-exception & appointment-scheduling workflows + client
 ```
 
+## Phase G0 — Production Foundations (durability · real auth · edge · CI/CD)
+
+Phase G0 (from [`gap.md`](./gap.md)) turns the correctness core from an in-memory
+skeleton into a **durable, authenticated, deployable** service. It is complete and
+validated end-to-end against real Postgres 16 + PostGIS: **368 tests green** and the
+HTTP smoke test **PASS 141/141 against the Postgres backend with real JWT auth in
+`NODE_ENV=production`**.
+
+**Durable persistence (§3.1).** Every business aggregate now persists in Postgres.
+Two generic adapters back all ~25 aggregates behind the existing ports with
+behaviour identical to the in-memory stores:
+
+- `PgStore<T>` — versioned aggregates with optimistic locking (`UPDATE … WHERE version = $`).
+- `PgRepository<T>` — append-only aggregates.
+- `PgBookingStore` — the double-booking guarantee, enforced by DB UNIQUE constraints
+  (a losing writer's `23505` maps to a typed `DoubleBookingError`).
+
+Persistence convention: each aggregate is a document — `(id text, tenant_id uuid,
+version int, data jsonb, created_at, updated_at)` — with `tenant_id`/`version`
+promoted to columns for RLS and optimistic locking. Migrations `0002`/`0003` create
+the tables, RLS policies, and the app role. Set `REPOSITORY_BACKEND=postgres` to use it.
+
+**Database roles & RLS (§3.6).** Row-level security is **only enforced against a
+non-superuser role** — `FORCE ROW LEVEL SECURITY` is bypassed by superusers. The API
+must therefore connect as `relaygrid_api` (a non-superuser member of the
+`relaygrid_app` role created by migration `0003`), or tenant isolation is silently
+ineffective. Provision it after migrating:
+
+```bash
+pnpm db:migrate
+ADMIN_DATABASE_URL=postgres://postgres@localhost:5432/relaygrid \
+  APP_DB_PASSWORD=change-me bash scripts/create-app-role.sh
+# then point the API at postgres://relaygrid_api:change-me@localhost:5432/relaygrid
+```
+
+Tenant IDs are UUIDs in Postgres mode. A cross-tenant read returns **zero rows at
+the database layer**, proven in `packages/db/src/pg-adapters.test.ts` with a raw
+unfiltered query inside another tenant's transaction.
+
+**Real authentication (§3.2).** The unsigned, forgeable mock token is replaced by
+cryptographic JWT verification (`apps/api/src/common/jwt.ts`, dependency-free):
+
+- **HS256** (shared secret) for first-party / service-to-service tokens, **RS256**
+  (IdP public key, WorkOS/Auth0) for SSO. The algorithm is pinned (defeats
+  `alg:none` and RS↔HS confusion); `exp`/`nbf`/`iss`/`aud` are enforced.
+- `AuthGuard` + `RbacGuard` are **global** with a `@Public()` opt-out (health only),
+  so a new controller cannot ship unauthenticated.
+- `AUTH_MODE=mock` (legacy) is **rejected in production** by the config layer.
+
+**Edge hardening (§3.8).** `enableCors()` with an origin allowlist, security-header
+middleware (CSP/HSTS/nosniff/frame-deny, strips `X-Powered-By`), a fixed-window rate
+limiter, and **Zod-validated configuration at boot** (fail-fast on a missing
+`DATABASE_URL` in postgres mode, a weak `AUTH_JWT_SECRET`, or mock auth in prod).
+
+**Delivery pipeline (§3.10).** CI runs build → lint → migrate → tests → smoke against
+a `postgis/postgis` service; tagged releases publish API + worker images to GHCR and
+run a migration-gated staging deploy. `infra/terraform/` provisions the managed
+dependencies (RDS Postgres, ElastiCache Redis, SQS + DLQ, Secrets Manager).
+
+Run it end-to-end locally:
+
+```bash
+pnpm -r build
+REPOSITORY_BACKEND=postgres \
+  DATABASE_URL=postgres://relaygrid_api:change-me@localhost:5432/relaygrid \
+  AUTH_MODE=jwt AUTH_JWT_SECRET=$(openssl rand -hex 24) NODE_ENV=production \
+  node apps/api/dist/main.js &
+AUTH_JWT_SECRET=<same-secret> bash scripts/smoke.sh
+```
+
 ## Phase 1 — broker-side load coverage
 
 The domain correctness core is implemented as pure, exhaustively unit-tested
@@ -161,27 +231,41 @@ pnpm -r build        # compile every package + app (also full typecheck)
 pnpm test            # run the vitest suite (tenant isolation, idempotency, RBAC, gateway, ...)
 pnpm lint            # eslint
 
-# Run the API with in-memory backends (no infra required):
-pnpm -r build && node apps/api/dist/main.js
-pnpm smoke           # end-to-end HTTP smoke test against a running API
+# Run the API with in-memory backends (dev/test; needs a JWT secret):
+pnpm -r build
+AUTH_JWT_SECRET=$(openssl rand -hex 24) node apps/api/dist/main.js
+AUTH_JWT_SECRET=<same-secret> pnpm smoke   # end-to-end HTTP smoke test
 
 # Real infrastructure (Postgres+PostGIS, Redis, Temporal, LocalStack):
 pnpm infra:up
-pnpm db:migrate      # apply SQL migrations incl. PostGIS + row-level security
+pnpm db:migrate      # apply SQL migrations incl. PostGIS + RLS + app role
+bash scripts/create-app-role.sh   # provision the non-superuser API login role (see Phase G0)
 pnpm dev:worker      # start the Temporal worker
 ```
 
+Postgres integration tests run when `TEST_DATABASE_URL` points at a migrated
+database; otherwise they skip (so a DB-less `pnpm test` stays green).
+
 ### Calling the API
 
-Phase 0 uses a mock bearer token — base64url-encoded JSON `{ userId, tenantId,
-roles }` (replaced by WorkOS/Auth0 JWTs in Phase 0.2 hardening):
+Auth now uses **real, signed JWTs** (Phase G0). Mint an HS256 token with the same
+`AUTH_JWT_SECRET` the API runs with — `sub`, `tenant_id`, and `roles` claims map to
+the request context:
 
 ```bash
-TOKEN=$(printf '{"userId":"u1","tenantId":"tenant-a","roles":["dispatcher"]}' | base64 | tr '+/' '-_' | tr -d '=')
+SECRET=<the-api-AUTH_JWT_SECRET>
+b64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+H=$(printf '{"alg":"HS256","typ":"JWT"}' | b64)
+P=$(printf '{"sub":"u1","tenant_id":"11111111-1111-1111-1111-111111111111","roles":["dispatcher"],"exp":%s}' "$(($(date +%s)+3600))" | b64)
+S=$(printf '%s.%s' "$H" "$P" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64)
+TOKEN="$H.$P.$S"
 curl -s -X POST http://localhost:3000/v1/ping \
   -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -H 'idempotency-key: demo-1' -d '{"message":"cover load 42"}'
 ```
+
+A forged token (wrong signature) or the legacy unsigned base64 token is rejected
+with **401**. The `scripts/smoke.sh` helper mints these tokens for you.
 
 ## How Phase 0 satisfies its exit criteria
 

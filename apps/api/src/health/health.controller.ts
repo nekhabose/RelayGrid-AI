@@ -1,6 +1,8 @@
 import { Controller, Get } from '@nestjs/common';
+import { Public } from '../common/public.decorator';
 
 /** Liveness/readiness endpoints (spec §33.3, §35). Public (no auth). */
+@Public()
 @Controller('health')
 export class HealthController {
   @Get()

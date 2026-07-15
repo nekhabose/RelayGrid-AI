@@ -1,31 +1,46 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for the Phase 0 reference flow against a running API.
-# Proves over HTTP: health, auth, RBAC, the full guarded ping flow, idempotency,
-# and tenant isolation. Exit non-zero on any failure.
+# End-to-end smoke test against a running API. Proves over HTTP: health, real
+# JWT auth (forged/unsigned tokens rejected — G0.2), RBAC, edge security headers
+# (G0.3), the full guarded flows across Phases 0–5, idempotency, and tenant
+# isolation. Runs against either the in-memory or the durable Postgres backend
+# (tenant IDs are UUIDs so RLS-backed persistence works). Exit non-zero on any
+# failure.
 set -euo pipefail
 
 BASE="${BASE_URL:-http://localhost:3000}"
+# Must match the API's AUTH_JWT_SECRET (HS256). Tenant IDs are UUIDs so the same
+# tokens work against the Postgres backend (uuid tenant_id + RLS).
+SECRET="${AUTH_JWT_SECRET:-relaygrid-dev-secret-change-me-01234567}"
+TENANT_A="${TENANT_A_ID:-11111111-1111-1111-1111-111111111111}"
+TENANT_B="${TENANT_B_ID:-22222222-2222-2222-2222-222222222222}"
 PASS=0
 FAIL=0
 
-# base64url-encode a mock bearer token {userId,tenantId,roles}
-mint() {
-  printf '%s' "$1" | base64 | tr '+/' '-_' | tr -d '='
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+
+# Mint a signed HS256 JWT: jwt <sub> <tenantId> <roles-json> [secret]
+jwt() {
+  local secret="${4:-$SECRET}" hdr pl now exp sig
+  now=$(date +%s); exp=$((now + 3600))
+  hdr=$(printf '{"alg":"HS256","typ":"JWT"}' | b64url)
+  pl=$(printf '{"sub":"%s","tenant_id":"%s","roles":%s,"iat":%s,"exp":%s}' "$1" "$2" "$3" "$now" "$exp" | b64url)
+  sig=$(printf '%s.%s' "$hdr" "$pl" | openssl dgst -sha256 -hmac "$secret" -binary | b64url)
+  printf '%s.%s.%s' "$hdr" "$pl" "$sig"
 }
-TOKEN_A=$(mint '{"userId":"u1","tenantId":"tenant-a","roles":["dispatcher"]}')
-TOKEN_B=$(mint '{"userId":"u2","tenantId":"tenant-b","roles":["dispatcher"]}')
-TOKEN_DRIVER=$(mint '{"userId":"u3","tenantId":"tenant-a","roles":["driver"]}')
+TOKEN_A=$(jwt u1 "$TENANT_A" '["dispatcher"]')
+TOKEN_B=$(jwt u2 "$TENANT_B" '["dispatcher"]')
+TOKEN_DRIVER=$(jwt u3 "$TENANT_A" '["driver"]')
 # Operations managers hold broker_config:manage + reviews:decide (dispatchers do not).
-TOKEN_MGR=$(mint '{"userId":"m1","tenantId":"tenant-a","roles":["operations_manager"]}')
-TOKEN_MGR_B=$(mint '{"userId":"m2","tenantId":"tenant-b","roles":["operations_manager"]}')
+TOKEN_MGR=$(jwt m1 "$TENANT_A" '["operations_manager"]')
+TOKEN_MGR_B=$(jwt m2 "$TENANT_B" '["operations_manager"]')
 # Administrators hold integrations:manage (Phase 2 connector registration).
-TOKEN_ADMIN=$(mint '{"userId":"ad1","tenantId":"tenant-a","roles":["administrator"]}')
+TOKEN_ADMIN=$(jwt ad1 "$TENANT_A" '["administrator"]')
 # Compliance analysts hold fraud:review (Phase 4 fraud case decisions).
-TOKEN_COMPLIANCE=$(mint '{"userId":"ca1","tenantId":"tenant-a","roles":["compliance_analyst"]}')
-TOKEN_COMPLIANCE_B=$(mint '{"userId":"ca2","tenantId":"tenant-b","roles":["compliance_analyst"]}')
+TOKEN_COMPLIANCE=$(jwt ca1 "$TENANT_A" '["compliance_analyst"]')
+TOKEN_COMPLIANCE_B=$(jwt ca2 "$TENANT_B" '["compliance_analyst"]')
 # Org owners hold the full Phase 5 enterprise surface incl. keys:manage.
-TOKEN_OWNER=$(mint '{"userId":"o1","tenantId":"tenant-a","roles":["org_owner"]}')
-TOKEN_OWNER_B=$(mint '{"userId":"o2","tenantId":"tenant-b","roles":["org_owner"]}')
+TOKEN_OWNER=$(jwt o1 "$TENANT_A" '["org_owner"]')
+TOKEN_OWNER_B=$(jwt o2 "$TENANT_B" '["org_owner"]')
 
 check() { # name expected actual
   if [ "$2" = "$3" ]; then
@@ -44,10 +59,22 @@ status() { # method path token [body] [extra-header]
   curl "${args[@]}"
 }
 
+header() { # path header-name
+  curl -s -D - -o /dev/null "$BASE$1" | tr -d '\r' | awk -F': ' -v h="$2" 'tolower($1)==tolower(h){print $2}'
+}
+
 echo "Phase 0 smoke test -> $BASE"
 
 check "health is public"            "200" "$(status GET /health '')"
 check "unauthenticated create -> 401" "401" "$(status POST /v1/ping '' '{"message":"hi"}')"
+# Auth (G0.2): forged (wrong-signature) and unsigned legacy tokens are rejected.
+FORGED=$(jwt u1 "$TENANT_A" '["org_owner"]' "wrong-secret-wrong-secret-01234567")
+check "forged token -> 401"         "401" "$(status POST /v1/ping "$FORGED" '{"message":"hi"}')"
+LEGACY=$(printf '{"userId":"x","tenantId":"%s","roles":["org_owner"]}' "$TENANT_A" | b64url)
+check "unsigned mock token -> 401"  "401" "$(status POST /v1/ping "$LEGACY" '{"message":"hi"}')"
+# Edge hardening (G0.3): security headers present on the public health endpoint.
+check "header x-content-type-options" "nosniff" "$(header /health x-content-type-options)"
+check "header x-frame-options"        "DENY"    "$(header /health x-frame-options)"
 check "driver lacks ping:create -> 403" "403" "$(status POST /v1/ping "$TOKEN_DRIVER" '{"message":"hi"}')"
 check "invalid body -> 400"         "400" "$(status POST /v1/ping "$TOKEN_A" '{"message":""}')"
 
@@ -72,7 +99,7 @@ check "replayed flag is true"       "true" "$REPLAYED"
 # Tenant isolation: tenant-b cannot read tenant-a's ping.
 check "cross-tenant read -> 404"    "404" "$(status GET "/v1/ping/$PING_ID" "$TOKEN_B")"
 # Tenant isolation: header/token mismatch rejected.
-check "x-tenant-id mismatch -> 403" "403" "$(status GET "/v1/ping/$PING_ID" "$TOKEN_A" '' 'x-tenant-id: tenant-b')"
+check "x-tenant-id mismatch -> 403" "403" "$(status GET "/v1/ping/$PING_ID" "$TOKEN_A" '' "x-tenant-id: $TENANT_B")"
 
 # ---------------------------------------------------------------------------
 # Phase 1 — broker-side load coverage over HTTP.

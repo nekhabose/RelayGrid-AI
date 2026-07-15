@@ -65,7 +65,7 @@ export class RecoveryService {
       // the requires_review waypoint, then release the fallen truck's lock.
       await this.markFalloff(ctx, load);
       if (input.availabilityId) {
-        this.deps.bookings.releaseReservation(ctx, input.availabilityId);
+        await this.deps.bookings.releaseReservation(ctx, input.availabilityId);
         await this.deps.events.publish(
           buildEnvelope(this.deps.ids, this.deps.clock, {
             ctx,

@@ -1,0 +1,365 @@
+# RelayGrid AI — Gap Analysis & Production Remediation Plan
+
+**Author:** Principal Architecture Review
+**Date:** 2026-07-15
+**Scope:** Full-stack audit of the RelayGrid AI monorepo against `RelayGrid_AI_Product_and_Architecture_Requirements.md` (47 sections) and the delivery claims in `plan.md` / `README.md`.
+**Method:** Direct source inspection plus three parallel evidence-gathering passes (persistence & wiring, durable execution & eventing, external providers, and auth/security/observability/CI). Every finding below is anchored to a file and line.
+
+---
+
+## 1. Executive Summary
+
+### 1.1 Verdict
+
+RelayGrid AI is an **exceptionally well-architected backend skeleton** whose **domain-logic core is genuinely complete and exhaustively tested** — but it is **not a running product**, and it is **not close to production-ready**. `plan.md` describes all five phases as "backend complete," and that claim is accurate *for the definition it uses*: pure, in-memory, deterministic business logic proven by 349 unit tests and a 137-check HTTP smoke test.
+
+The gap is that this definition excludes almost everything that makes software a *system*:
+
+- **No durable state.** Every business entity (loads, carriers, bookings, shipments, documents, fraud cases, identities, keys — ~25 aggregates) lives in an in-memory `Map`. The process restarts, the company's data is gone. Only the Phase-0 `ping` entity has a wired Postgres path.
+- **No real authentication.** Identity is an *unsigned, base64-encoded JSON token*. Any client can forge any tenant and any role. This is the single most serious finding.
+- **No AI.** The "AI-native" platform has no LLM adapter. The AI gateway is real and well-built, but its only provider is a mock that echoes its input, and it is never instantiated outside tests.
+- **No external integration works.** Telephony, SMS, WhatsApp, email send, object storage, malware scanning, KMS, FMCSA/insurance/identity feeds, load boards, EDI transport, and telematics are all no-op stubs, unwired, or replaced by booleans passed in the HTTP request body.
+- **No durable execution.** The Temporal worker and workflow definitions are real, but all activities are stubs and the API never connects to them — it uses an in-memory simulation. The transactional outbox is dead code that is never written to or drained.
+- **No user interface.** `apps/web` does not exist. There is zero UI for any of the eight personas in the spec.
+- **No delivery pipeline.** CI runs build + lint + test only. No smoke test in CI, no image publish, no deploy, no IaC, no secrets management.
+
+**One-line summary:** *The hard, rare part (a correct, tenant-aware, guardrail-enforcing domain model) is done and done well. The large, conventional part (persistence, identity, integrations, durability, UI, and the delivery pipeline that turns the model into a service) is essentially all still ahead.*
+
+### 1.2 Readiness scorecard
+
+| Dimension | State | Grade |
+|---|---|---|
+| Domain correctness core | Pure logic complete, 368 tests | 🟢 Strong |
+| Architecture / ports & adapters | Clean seams throughout | 🟢 Strong |
+| Input validation & error contract | Zod + typed exception filter | 🟢 Strong |
+| Persistence (durable state) | **G0: all ~25 aggregates persist via generic Pg adapters + RLS** | 🟢 Closed in G0 |
+| Authentication / identity | **G0: real HS256/RS256 JWT verification; forgeable token removed** | 🟢 Closed in G0 |
+| Durable execution (Temporal) | Real defs, stub activities, unwired | 🔴 Critical gap (G1) |
+| Event delivery / outbox | In-memory bus; outbox dead code | 🔴 Critical gap (G1) |
+| External providers (all vendors) | Noop / mock / unwired | 🔴 Critical gap (G2) |
+| AI / LLM layer | Mock provider only, unwired | 🔴 Critical gap (G2) |
+| Frontend / UX | Does not exist | 🔴 Critical gap (G3) |
+| Observability (traces/metrics) | Logs real; no exporter, no metrics | 🟠 Partial (G4) |
+| Security hardening (edge) | **G0: CORS + headers + rate limit + fail-fast config** | 🟢 Closed in G0 |
+| Persistence tenant-isolation (RLS) | **G0: enforced at DB via non-superuser role; proven cross-tenant=0** | 🟢 Closed in G0 |
+| CI/CD & infrastructure | **G0: build+lint+test+migrate+smoke; image publish; migration-gated deploy; Terraform** | 🟢 Closed in G0 |
+
+---
+
+## 2. How To Read This Document
+
+The original `plan.md` phases (0–5) are **feature/domain phases** — they slice the product by *business capability*. They are the wrong axis for remediation, because the gaps are overwhelmingly **cross-cutting infrastructure** that every feature shares. Closing them feature-by-feature would mean wiring Postgres 25 times and real auth 5 times.
+
+This document therefore re-slices the remaining work into **remediation phases G0–G5**, ordered by **dependency and risk**, not by business feature. Each phase has entry criteria, workstreams, and a hard exit gate. The mapping back to the original phases and spec sections is preserved in each workstream.
+
+> **Terminology:** "Seam" = a port/interface that already exists with a stub adapter, so the work is *implement + wire*, not *design from scratch*. RelayGrid's biggest asset is that nearly every gap below is a seam, not a greenfield.
+
+---
+
+## 3. Detailed Findings
+
+Severity: **S1** = blocks any production use / security-critical · **S2** = blocks real-world operation of a capability · **S3** = quality/scale/operability.
+
+> **Update 2026-07-15 — Phase G0 delivered.** The findings below record the state *as audited*. **§3.1 (persistence), §3.2 (auth), §3.6 (RLS), §3.8 (edge hardening), and §3.10 (CI/CD) are now RESOLVED** by Phase G0 — see the ticked Phase G0 workstreams in §4 for what shipped and the executed exit-gate evidence. §3.3, §3.4 (durability/eventing), §3.5, §3.7, §3.9 remain open for G1–G4.
+
+### 3.1 Persistence — no durable state for any business entity — **S1**
+
+**Evidence.**
+- `apps/api/src/composition.ts:14-31` — the composition root wires a Postgres repository **only** for `pings`. It calls `buildApplication({ logger, pings })` with nothing else.
+- `packages/app-core/src/application.ts:124-155` — `buildApplication` declares ~25 repositories (`loads`, `carriers`, `bookings`, `shipments`, `trackingEvents`, `documents`, `emails`, `drivers`, `preferences`, `messages`, `offers`, `appointments`, `fraudCases`, `relationships`, `lanes`, `idpConfigs`, `managedUsers`, `customRoles`, `keyRings`, `slaTargets`, …). Each defaults to `InMemoryRepository` / `InMemoryStore` when not injected (`application.ts:48-51`), and none is injected.
+- `packages/db/migrations/` contains exactly **two** files: `0000_init.sql` (Phase 0: orgs, users, memberships, audit_log, outbox, idempotency_keys, pings) and `0001_phase1_freight.sql` (Phase 1: carriers, loads, bookings, reservations, etc.). **Phases 2–5 have no schema at all.**
+
+**Impact.** All state is lost on restart. Horizontal scaling is impossible (each replica has its own memory). The RLS tenant-isolation policies that *do* exist (§3.6) are unreachable because the in-memory path bypasses the database entirely. This is the foundation every other capability sits on.
+
+### 3.2 Authentication — unsigned, forgeable identity — **S1 (security-critical)**
+
+**Evidence.**
+- `apps/api/src/common/request-context.ts:16-37` — `decodeMockToken()` does `JSON.parse(Buffer.from(raw, 'base64url'))` and takes `userId`, `tenantId`, and `roles` **directly from the caller-supplied token body**. There is no signature, no JWKS, no session lookup. The docstring says so: *"Replace with WorkOS/Auth0 JWT verification in Phase 0.2 hardening."*
+- `apps/api/src/common/auth.guard.ts:16` — the only auth guard just calls `decodeMockToken`.
+- No auth library is present (`jsonwebtoken`, `jose`, `@nestjs/jwt`, `passport`, `workos`, `auth0` — all absent). `.env.example` sets `AUTH_MODE=mock`.
+- **SSO/SCIM (Phase 5):** `enterprise-identity-service.ts` `jitProvision()` trusts a caller-supplied `attributes` map with **no SAML/OIDC assertion signature verification**.
+
+**Impact.** Any actor can impersonate any user in any tenant with any role by base64-encoding a JSON object. Every downstream control — RBAC, tenant isolation, the privilege-escalation guard, fraud review gating — is keyed off this forgeable identity and is therefore currently decorative. **Nothing else in this document matters until this is fixed.**
+
+### 3.3 Durable execution (Temporal) — real code, never connected — **S1**
+
+**Evidence.**
+- `apps/api/src/composition.ts:24-28` — if `WORKFLOW_BACKEND=temporal`, the code **logs a warning and still returns the in-memory app**.
+- `packages/app-core/src/application.ts:211` — `workflows = options.workflows ?? new InMemoryWorkflowClient(logger)`; no caller ever passes a Temporal client. `InMemoryWorkflowClient` just records to a `Map`.
+- `apps/workflow-worker/src/temporal-client.ts` — `TemporalWorkflowClient` / `createTemporalClient` are **defined but never instantiated** anywhere outside their own file.
+- `apps/workflow-worker/src/activities.ts` — **every activity is a stub returning a hardcoded constant** (e.g. `generateCandidates → { candidateCount: 0 }`, `reserveAndBook → { bookingId: null }`), each with a comment "in production this delegates to X service."
+- The *real* cover-load logic lives in `packages/app-core/src/cover-load-orchestrator.ts` and runs **in-process, synchronously, non-durably** — the Temporal path is a hollow parallel skeleton.
+
+**Impact.** No workflow is crash-safe, retryable, or resumable. A process restart mid-cover-load loses the operation. The spec's §4.5 "durable execution" guarantee is unmet.
+
+### 3.4 Event delivery & transactional outbox — dead code — **S1**
+
+**Evidence.**
+- `packages/events/` provides `InMemoryEventBus` (synchronous in-process pub/sub), wired at `application.ts:210`. No SQS/SNS/Kafka client exists.
+- `packages/events/src/outbox.ts` `InMemoryOutbox` has `stage()`/`relay()` but is **never instantiated and never called** in any non-test source. The Postgres `outbox` table (`schema.ts:73-84`) has **zero writers and zero readers**. Services publish **directly** to the in-memory bus (e.g. `ping-service.ts:89`), the line right after a comment claiming outbox staging.
+- `InMemoryIdempotencyStore` is a `Map` of promises; the Postgres-backed idempotency adapter is not implemented.
+
+**Impact.** The atomic "commit state + emit event" guarantee the README advertises does not exist. Events are lost on restart and never leave the process. At-least-once delivery, replay, and downstream consumers are all impossible.
+
+### 3.5 External providers — none real — **S1/S2**
+
+Clean port/adapter interfaces exist, but no vendor integration is implemented **and the entire `@relaygrid/providers` package is never imported by application code** (`apps/api/src` and `packages/app-core/src` reference it only in comments). The one external seam actually wired at runtime is KMS — running the mock.
+
+| Capability | Spec § | State | Evidence |
+|---|---|---|---|
+| Voice / telephony | §15 | Noop, unwired | `providers/src/noop.ts:20`; voice logic reads a fixture `CallExtractionSource` (`voice-responder.ts`) |
+| SMS | §17 | Noop, unwired | `noop.ts:40`; `messaging-service.ts` stores in-memory only |
+| WhatsApp | §17 | Absent | No interface, no reference |
+| Email send / IMAP / SMTP / OAuth | §19 | Noop; no transport | `noop.ts:30`; `email-service.ts` only publishes `email.sent`, never sends |
+| Object storage / S3 | §20 | Fabricated URL, no bytes | `document-service.ts:205` returns a fake `s3://…?sig=signed` string; ingest stores metadata only |
+| Malware scanning | §20 | Client-supplied boolean | `document-service.ts:82` uses `input.scanClean ?? true` |
+| KMS / encryption | §32 | **Mock crypto** (wired) | `mock-kms.ts` = XOR keystream + FNV MAC, *not real cryptography* |
+| FMCSA / authority feed | §23 | Boolean from request body | `fraud.controller.ts:23-34` passes `authorityActive` etc.; `NoopComplianceProvider` unwired |
+| Insurance verification | §23 | Boolean only | `insuranceValid` input; no feed |
+| Load boards (DAT/Truckstop) | §11 | Absent | No adapter or reference |
+| EDI (X12) transport (VAN/AS2/SFTP) | §25 | Parser only | `edi-service.ts` parses strings posted to an HTTP endpoint; no transport |
+| Telematics / ELD / GPS | §16 | Absent | `tracking-service.ts` asserts status via API input |
+| Maps / geocoding | §13 | Noop (`0,0`) | `noop.ts:50` |
+| **LLM / AI gateway** | §26 | **Mock only, unwired** | `ai-gateway` is well-built (fallback chain, redaction, prompt registry, eval harness) but `MockModelProvider` is the only provider and `ModelGateway` is never instantiated outside tests. No Anthropic/OpenAI adapter exists. |
+
+`packages/providers/src/circuit-breaker.ts` is fully implemented and tested but **wraps no call site**.
+
+**Impact.** The platform cannot place a call, send a text or email, store a document, verify a carrier against a real authority, ingest a load from a board, receive real EDI, track a truck, or run a single model inference. The "autonomous AI agent" value proposition is entirely unrealized — the agent behaviors are deterministic rule engines, not model-driven.
+
+### 3.6 Multi-tenancy / RLS — real, but bypassed — **S2**
+
+**Evidence.** RLS is genuinely implemented in SQL: `0000_init.sql:103-116` and `0001_phase1_freight.sql:212-228` `ENABLE`/`FORCE ROW LEVEL SECURITY` + tenant-isolation policies; `db/src/client.ts:16-35` `withTenantTransaction()` sets `app.tenant_id` per transaction. **But** only `PgPingRepository` uses it, and the DB backend is off by default (`config.ts:15` → `memory`). Every other domain relies solely on the app-layer `authorize()` check — whose tenant identity is itself forgeable (§3.2).
+
+**Impact.** The strongest isolation mechanism in the codebase protects exactly one non-business table. Phases 2–5 tables would also need RLS policies added (they have no schema yet).
+
+### 3.7 Observability — partial — **S2/S3**
+
+**Evidence.** Structured pino logging with `AsyncLocalStorage` correlation IDs is real (`observability/src/logger.ts`, `context.ts`). **But** the only OTel dependency is `@opentelemetry/api` — **no SDK, no exporter, no instrumentation** — so `withSpan` returns a no-op tracer and spans are created and discarded. There are **no metrics at all** (no MeterProvider/Prometheus/counters). The audit sink writes to logs + an in-memory array; the immutable `audit_log` DB sink is not implemented.
+
+**Impact.** No distributed traces, no dashboards, no SLOs measurable in production, no queryable/immutable audit trail — despite §8.6 audit requirements.
+
+### 3.8 Security hardening (HTTP edge) — largely missing — **S2**
+
+**Evidence.** No rate limiting (`@nestjs/throttler` absent), no CORS (`main.ts` never calls `enableCors()`), no security headers (no helmet), no CSRF, no env-schema validation (raw `process.env` in `config.ts`). **Positives:** Zod request-body validation (`http.ts` + per-controller schemas) and a global typed `DomainExceptionFilter` returning a stable `{ error, correlationId }` envelope are both real and good.
+
+### 3.9 Frontend / UX — does not exist — **S1 for product, S3 for backend**
+
+**Evidence.** There is no `apps/web`. The README and plan defer all UI. The spec requires interfaces for eight personas (§5) — broker rep, account manager, ops manager, carrier dispatcher, owner-operator, driver, compliance analyst, platform admin — plus dashboards (§41). None exist.
+
+**Impact.** No human can use the system. Every workflow requiring human-in-the-loop review (§4.3) — the fraud queue, the approval queue, uncertain-automation escalations — has no surface for a human to act on.
+
+### 3.10 CI/CD & infrastructure — minimal — **S2**
+
+**Evidence.** `.github/workflows/ci.yml` runs checkout → install → build → lint → test. No smoke test in CI (commented placeholder), no container publish, no deploy job, no environments, no GitHub secrets, no IaC (`*.tf`/helm/k8s all absent), no secrets management. Infra = `docker-compose.yml` (local) + two `Dockerfile`s built by nothing automated.
+
+### 3.11 What is genuinely strong (do not rebuild)
+
+To calibrate the effort estimates: the following are real and high-quality, and the remediation *depends* on them rather than replacing them.
+
+- **Domain layer** (`packages/domain`) — pure, deterministic, exhaustively unit-tested (state machines, matching math, negotiation policy, freshness rules, fraud scoring, EDI X12 parsing with envelope-integrity checks, RBAC grant map).
+- **Ports & adapters discipline** — every external concern is already an interface with a swappable adapter. This is what makes the remediation *implement-and-wire* rather than *redesign*.
+- **Guardrails** — the double-booking safety proof (4 independent mechanisms), the "AI proposes, domain executes" boundary, money-adjacent → human-review routing, no-invented-facts constraints.
+- **Contract hygiene** — Zod validation, typed error envelope, RLS SQL (where reached), HMAC webhook verification with replay protection (`domain/src/integration.ts:188`).
+
+---
+
+## 4. Remediation Plan (Phases G0–G5)
+
+Each phase lists **workstreams → key tasks**, **dependencies**, and a binding **exit gate**. Effort is in engineer-weeks (EW) as a planning order-of-magnitude for a small senior team, not a commitment. Phases G2 and G3 can run largely in parallel once G0/G1 land.
+
+```
+Dependency graph:
+  G0 (Foundations: persistence + auth + security + CI)  ──┬── G1 (Durability & eventing)
+                                                          ├── G2 (External integrations + AI)
+                                                          └── G3 (Frontend)         [G2 & G3 parallel]
+  G1 + G2 ── G4 (Scale, DR, compliance hardening)
+  all ────── G5 (Launch readiness)
+```
+
+---
+
+### Phase G0 — Production Foundations *(make it real and safe)* — **~10–14 EW** — ✅ **COMPLETE (2026-07-15)**
+
+**Goal.** Turn the in-memory skeleton into a durable, authenticated, deployable service. Nothing else can be trusted in production until this lands. Closes §3.1, §3.2, §3.6, §3.8, §3.10.
+
+**Status.** Delivered and validated end-to-end against a real Postgres 16 + PostGIS instance: **368 unit/integration tests green** (349 baseline + 6 Postgres persistence/RLS/double-booking integration tests + 13 auth/edge unit tests) and the **HTTP smoke test passes 141/141 against the durable Postgres backend with real JWT auth in `NODE_ENV=production`**. Every exit-gate check below was executed, not just designed. See "Delivery evidence" at the end of this section.
+
+**Entry criteria.** None — this is the starting point.
+
+**Workstream G0.1 — Persist every aggregate (§3.1). ✅**
+- **Migration `0002_phase_g0.sql`** creates a durable table for every remaining aggregate (integrations, integration_calls, tms_links, shipments, tracking_events, exception_cases, documents, emails, drivers, carrier_preferences, messages, carrier_offers, appointments, fraud_cases, carrier_relationships, lane_stats, idp_configs, managed_users, custom_roles, tenant_key_rings, sla_targets) plus the re-homed Phase-1 aggregates. **Persistence convention:** each aggregate is a document — `(id text, tenant_id uuid, version int, data jsonb, created_at, updated_at)` — with `tenant_id`/`version` promoted to columns for RLS + optimistic locking. This lets **two generic adapters** (`PgStore` for versioned, `PgRepository` for append-only) serve all ~25 aggregates with behaviour identical to the in-memory stores, so no service/domain code changed. (`id` is `text` because identity is not always a UUID — lane stats use `IL-TX-dry_van`, TMS links use external ids.)
+- `PgStore` / `PgRepository` implement the existing `MutableRepository`/`Repository` ports over `withTenantTransaction` (mirrors `PgPingRepository`); `PgBookingStore` is backed by the **typed** `bookings`/`reservations` tables so the double-booking guarantee is enforced by the DB UNIQUE constraints (SQLSTATE 23505 → typed `DoubleBookingError`/`ReservationConflictError`). The `BookingStore` port was made async to allow the durable adapter.
+- The composition root injects **all** Postgres repositories when `REPOSITORY_BACKEND=postgres`; in-memory remains the test/dev default.
+- **Migration `0003_app_role.sql`** creates the least-privilege `relaygrid_app` role. *Critical finding:* `FORCE ROW LEVEL SECURITY` is bypassed by superusers, so the API must connect as a **non-superuser** role or RLS is silently ineffective — the durable path now requires `relaygrid_api` (a non-superuser member of `relaygrid_app`).
+- RLS `..._tenant_isolation` policies + `FORCE ROW LEVEL SECURITY` added for every new table.
+- The double-booking + optimistic-version proofs now run against **real Postgres** in `pg-adapters.test.ts` (per the cross-cutting-risk requirement).
+
+**Workstream G0.2 — Real authentication & identity (§3.2). ✅**
+- `decodeMockToken` is replaced by real, dependency-free cryptographic JWT verification (`common/jwt.ts`) — **HS256** (shared secret / service tokens) and **RS256** (IdP public key, WorkOS/Auth0). Algorithm is pinned (defeats `alg:none`/RS↔HS confusion); `exp`/`nbf`/`iss`/`aud` enforced. The `RequestContext` output shape is unchanged, so nothing downstream changed. `AUTH_MODE=mock` is retained for dev only and **rejected in production** by the config layer.
+- `AuthGuard` + `RbacGuard` are registered as **global `APP_GUARD`s** with an explicit `@Public()` opt-out (health only) — a new controller cannot ship unauthenticated. `AuthGuard` is idempotent so it coexists with existing per-controller guards.
+- Short-lived **service-to-service tokens** are minted/verified via `common/mint-token.ts` (`actor_type: system`). *Follow-up:* worker↔API wiring lands with Temporal in **G1**; cryptographic **SAML/OIDC assertion signature verification for the enterprise `jitProvision` path is a tracked G0 follow-up** — the load-bearing S1 (forgeable API identity) is fully closed.
+
+**Workstream G0.3 — Edge hardening (§3.8). ✅**
+- `enableCors()` with an origin allowlist, dependency-free **security headers** middleware (CSP/HSTS/nosniff/frame-deny/…; strips `X-Powered-By`), and a **rate limiter** (in-memory fixed-window; Redis-backed for multi-instance is a G4 swap). All applied in the shared `createNestApp` so the tested chain is the shipped chain.
+- All environment configuration is validated by a **Zod schema at boot** (`config.ts`) — fail-fast on a missing `DATABASE_URL` in postgres mode, a weak/missing `AUTH_JWT_SECRET`, or `AUTH_MODE=mock` in production.
+- Secrets flow through Secrets Manager in the Terraform skeleton (G0.4) — no plaintext `.env` in a deployed environment.
+
+**Workstream G0.4 — Delivery pipeline (§3.10). ✅**
+- CI (`.github/workflows/ci.yml`) now runs **build → lint → migrate → unit+integration tests → smoke** against a `postgis/postgis` service, with the smoke test hitting a real API over HTTP with RLS enforced via the non-superuser role.
+- Tagged releases **build & publish API + worker images to GHCR** and run a **migration-gated staging deploy** (`db:migrate` must pass before rollout; `scripts/deploy-staging.sh` hook).
+- **Terraform IaC** (`infra/terraform/`) provisions the managed dependencies — RDS Postgres, ElastiCache Redis, SQS (+DLQ), Secrets Manager.
+
+**Exit gate G0 — all met (executed 2026-07-15).**
+1. ✅ Kill & restart the API — a load created before the kill is read back intact from the fresh process (verified live; and `pg-adapters.test.ts` proves store-level restart survival via a second pool).
+2. ✅ A forged (wrong-signature) or unsigned base64 token → **401**; a validly-signed token authenticates and maps to the correct tenant/roles (smoke + `edge.test.ts`).
+3. ✅ A cross-tenant read returns **zero rows at the database (RLS) layer** — proven with a raw, unfiltered `SELECT` inside tenant B's transaction returning 0, connecting as a non-superuser (`pg-adapters.test.ts`).
+4. ✅ CI runs build + lint + test + smoke (Postgres-backed) green; the tagged-release pipeline publishes images and deploys via a migration-gated staging job.
+5. ✅ Rate-limit (429 after max), CORS allowlist, and security headers verified by the automated `edge.test.ts` and re-checked over HTTP in `smoke.sh`.
+
+**Delivery evidence.**
+- `pnpm test` → **368 passed** (with `TEST_DATABASE_URL` set, the 6 Postgres integration tests run; without it they skip so a DB-less `pnpm test` stays green).
+- `REPOSITORY_BACKEND=postgres … NODE_ENV=production bash scripts/smoke.sh` → **PASS=141 FAIL=0**.
+- Restart-survival, forged-token rejection, and DB-layer RLS were each executed against a live Postgres 16 + PostGIS 3.6 instance.
+
+**Known follow-ups deferred by design (not blockers for the G0 gate):** Redis-backed rate limiting for multi-instance (G4); SAML/OIDC assertion signature verification for enterprise JIT SSO; secrets injected from Secrets Manager at deploy time (Terraform is provisioned; wiring is per-environment).
+
+---
+
+### Phase G1 — Durable Execution & Eventing *(make it crash-safe)* — **~5–7 EW**
+
+**Goal.** Real Temporal execution, real event delivery with the transactional outbox, DB-backed idempotency. Closes §3.3, §3.4. Depends on G0 (activities must call services backed by real repositories).
+
+**Workstream G1.1 — Wire Temporal (§3.3).**
+- Construct `TemporalWorkflowClient` in the composition root when `WORKFLOW_BACKEND=temporal`; stop returning the in-memory client from that branch.
+- Replace every stub in `activities.ts` with a real delegation to the corresponding app-core service (the orchestration logic already exists in `CoverLoadOrchestrator` et al. — activities should call into it, not re-implement it).
+- Deploy the `workflow-worker` as its own service against a running Temporal cluster; register it on the shared task queue.
+- Add replay/determinism tests and a chaos test: kill the worker mid-cover-load and assert the workflow resumes and still books exactly once.
+
+**Workstream G1.2 — Transactional outbox + real bus (§3.4).**
+- Implement the Postgres-backed outbox writer: services `stage()` events **in the same transaction** as the state change (replace the direct `events.publish` calls).
+- Implement a relay/poller process that drains `outbox` → the real broker (SQS/SNS or Kafka) and marks rows sent; add a `PgIdempotencyStore` with the unique-constraint guarantee.
+- Add consumer wiring + a dead-letter path; prove at-least-once delivery survives a restart.
+
+**Exit gate G1.**
+1. Cover-load runs as a durable Temporal workflow; a worker crash mid-flight resumes to completion with the double-booking invariant intact.
+2. A committed state change and its event are atomic: injecting a crash between them leaves the outbox row to be relayed on recovery (no lost or phantom events).
+3. Idempotency is enforced at the database; a replayed request with the same key does not re-execute.
+
+---
+
+### Phase G2 — External Integrations & the AI Layer *(make it do real work)* — **~14–20 EW** *(parallelizable with G3)*
+
+**Goal.** Implement and wire the vendor adapters behind the existing seams, in value order. Closes §3.5. Depends on G0.
+
+> Sequenced by business value. Each sub-workstream is independent; deliver as a vertical slice (adapter + wiring + circuit breaker + integration test) so each one ships usable.
+
+**G2.1 — The AI layer (highest leverage, §26).** Implement a real `ModelProvider` (Anthropic default via the latest Claude models, OpenAI fallback) behind the existing `ModelGateway`; instantiate the gateway in `buildApplication` and wire it into `matching-service` and `voice-responder`. Turn on the redaction + prompt-registry + eval-gate paths that already exist. **This is what makes the platform "AI-native" rather than a rules engine.** Wrap every provider call in the existing `CircuitBreaker`.
+
+**G2.2 — Telephony + voice (§15).** Real telephony adapter (e.g. Twilio/Telnyx) + a `voice-service` that streams to the AI layer; replace the fixture `CallExtractionSource`. Multi-provider failover + human transfer + SMS fallback.
+
+**G2.3 — Messaging (§17).** SMS + WhatsApp adapters; wire `messaging-service` to actually send; enforce the already-built consent/opt-out/quiet-hours logic against real delivery receipts.
+
+**G2.4 — Email (§19).** IMAP/OAuth ingest + SMTP send behind `EmailProvider`; connect the classify/automation/approval logic to real mailboxes with threading.
+
+**G2.5 — Documents & storage (§20).** Real object storage (S3/GCS) upload + signed URLs (replace the fabricated URL); real malware scanner (e.g. ClamAV) replacing the client boolean.
+
+**G2.6 — Verification feeds (§23).** FMCSA/authority + insurance + identity adapters behind `ComplianceProvider`; fraud verification consumes feed results instead of request-body booleans.
+
+**G2.7 — KMS (real crypto, §32).** Replace `MockKms` (XOR/FNV) with a real KMS adapter (AWS/GCP/Azure) implementing the `KmsProvider` port; validate envelope encryption + rotation + KEK-revocation against real crypto.
+
+**G2.8 — Load boards, EDI transport, telematics (§11, §25, §16).** DAT/Truckstop ingest; AS2/SFTP/VAN transport feeding the existing X12 parser; ELD/telematics (Project44/FourKites/MacroPoint) feeding `tracking-service` real positions.
+
+**Exit gate G2.** Each capability has a real adapter, is wired into `buildApplication`, is protected by a circuit breaker with a defined fallback, and passes an integration test against a sandbox/staging vendor account. A live call → extraction → booking flow and a real carrier-verification-against-FMCSA flow both pass end-to-end.
+
+---
+
+### Phase G3 — Frontend / Human Surfaces *(make it usable)* — **~16–24 EW** *(parallelizable with G2)*
+
+**Goal.** Build `apps/web` for the eight personas and the human-in-the-loop queues. Closes §3.9. Depends on G0 (stable authenticated API); does **not** depend on G2 (can build against the real API as integrations light up).
+
+**Workstream G3.1 — App shell & auth.** Scaffold `apps/web` (the README implies Next.js/React); integrate the real IdP login from G0.2; role-aware navigation.
+
+**Workstream G3.2 — Broker console (§41.1).** Load board, matching results, negotiation view, the cover-load dashboard, and — critically — the **approval queue** and **fraud-review queue** where humans act on escalations (§4.3).
+
+**Workstream G3.3 — Carrier portal (§41.2, mobile-first).** Recommended loads, offers, negotiation, driver assignment, tracking, documents, preferences.
+
+**Workstream G3.4 — Ops / compliance / admin.** Exception timelines, email inbox, audit & compliance reporting views (§8.6), tenant/RBAC/SSO/SCIM admin, SLA & DR dashboards.
+
+**Exit gate G3.** A broker can cover a load, and a compliance analyst can decide a fraud case, entirely through the UI, against the live API — no curl required. Accessibility (WCAG AA) and responsive layouts verified.
+
+---
+
+### Phase G4 — Scale, Resilience & Compliance Hardening — **~8–12 EW**
+
+**Goal.** Meet the spec's non-functional targets (§33 SLA/DR, §34 scale, §37 evaluation, §38 testing). Depends on G1 + G2.
+
+**Workstreams.**
+- **Observability (§3.7):** register the OTel SDK + OTLP exporter (spans currently discarded); add metrics (RED/USE + business KPIs); implement the immutable `audit_log` DB sink and expose queryable audit reporting.
+- **Load & chaos testing (§34, §38.4–38.5):** drive the §34.1 scale targets; fault-inject provider outages, broker failure, region loss.
+- **Multi-region DR (§33.1/§33.4):** implement and *measure* RPO/RTO; the SLA/DR readiness service currently self-reports `not_ready` — make it real.
+- **AI evaluation in production (§37):** wire the offline eval datasets + online metrics + release gates to real model telemetry; enable eval-gated prompt promotion against live traffic.
+- **Compliance program:** SOC 2 controls, data-retention/erasure, pen-test remediation.
+
+**Exit gate G4.** Documented, tested RPO/RTO met in a game-day region-failover; load test sustains target throughput with SLOs green on real dashboards; eval gates block a regressing prompt from promotion.
+
+---
+
+### Phase G5 — Launch Readiness — **~4–6 EW**
+
+**Goal.** Production cutover. Depends on all prior phases.
+
+**Workstreams.** Progressive delivery (canary/blue-green) wired into the G0.4 pipeline; runbooks + on-call + alerting; data migration/backfill tooling for pilot tenants; security review sign-off; a pilot-customer UAT against the full stack.
+
+**Exit gate G5.** A pilot tenant runs real freight through the platform end-to-end (load → match → outreach → book → track → deliver → settle) with humans acting via the UI, on real integrations, with durable state, real auth, live dashboards, and a tested rollback path.
+
+---
+
+## 5. Cross-Cutting Risks & Architectural Guidance
+
+| Risk | Why it bites | Mitigation |
+|---|---|---|
+| **Wiring lag masquerading as "done"** | The pattern throughout is real interface + stub adapter + comment "wire in Phase X." It reads as complete but executes as nothing. | Track an explicit **"wired & exercised in staging"** status per capability, distinct from "logic implemented." Do not accept "logic complete" as done-done. |
+| **Forgeable identity is load-bearing** | Every guardrail keys off `ctx.roles`/`tenantId`. Until G0.2, security tests give false assurance. | Do G0.2 **first**, before any capability is exposed beyond a trusted network. |
+| **In-memory tests won't catch DB concurrency** | The double-booking proof runs against a `Map`. Postgres transaction isolation, lock ordering, and RLS behave differently. | Re-run the concurrency proof against real Postgres in G0.1; treat it as the exit gate, not a nicety. |
+| **AI absence changes the product** | Marketed as "AI-native," but agent behaviors are deterministic. The real LLM will introduce latency, cost, non-determinism, and new failure modes the guardrails must actually handle at runtime. | Land G2.1 early; exercise the "AI proposes, domain executes" boundary under real model variance, not scripted mock output. |
+| **Outbox retrofit touches every service** | Services currently publish directly to the bus. Moving to staged-in-transaction outbox is a change at every write site. | Do it once in G1.2 as a shared helper; add a lint rule forbidding direct `events.publish` from services. |
+| **G2 and G3 scope is large and independent** | Each is a multi-month stream. | Parallelize with separate teams once G0/G1 land; vertical-slice each capability so value ships continuously. |
+
+**Guidance:** The architecture is sound — **do not refactor it.** The remediation is almost entirely *filling in adapters and wiring them at the composition root*, exactly what the ports/adapters design was built to allow. The one structural addition is the outbox relay + broker consumer topology (G1.2). Preserve the domain layer untouched; it is the asset.
+
+---
+
+## 6. Recommended Sequencing (at a glance)
+
+| Order | Phase | Theme | Rough effort | Gate |
+|---|---|---|---|---|
+| 1 | **G0** ✅ | Persistence + real auth + edge hardening + CI/CD | 10–14 EW | ✅ Survives restart; forged token rejected; RLS proven; staging deploy |
+| 2 | **G1** | Temporal + outbox/eventing + DB idempotency | 5–7 EW | Crash-safe cover-load; atomic state+event; DB idempotency |
+| 3a | **G2** | Real providers + the AI layer *(parallel)* | 14–20 EW | Every capability wired, circuit-broken, sandbox-tested |
+| 3b | **G3** | Frontend for 8 personas + HITL queues *(parallel)* | 16–24 EW | Cover a load & decide a fraud case via UI |
+| 4 | **G4** | Observability, scale, DR, prod eval, compliance | 8–12 EW | Game-day failover; SLOs green; eval gates live |
+| 5 | **G5** | Launch readiness & pilot cutover | 4–6 EW | Pilot tenant runs real freight end-to-end |
+
+**Critical path to a usable, secure pilot:** G0 → G1 → (G2.1 AI + minimum G2 integrations) → (G3 broker+carrier consoles) → G5. G4 and the long tail of G2/G3 harden and broaden after the pilot proves the loop.
+
+---
+
+## 7. Definition of "Production-Ready"
+
+RelayGrid AI is production-ready when **all** hold — none currently do:
+
+- [x] All business state persists in Postgres with per-tenant RLS enforced at the database; the service survives restart and scales horizontally. *(G0 — business state is durable & RLS-enforced over shared Postgres; per-instance rate-limit state moves to Redis in G4.)*
+- [x] Identity is cryptographically verified (JWT/SSO); no request can forge a tenant or role. *(G0 — API JWT path closed; enterprise SSO assertion-signature hardening is a tracked G0.2 follow-up.)*
+- [ ] Business workflows execute durably on Temporal and survive worker crashes with invariants intact. *(G1)*
+- [ ] State changes and their events are atomic via a transactional outbox drained to a real broker. *(G1)*
+- [ ] Every external capability (AI, voice, SMS/WhatsApp, email, storage, KMS, verification feeds, load boards, EDI transport, telematics) has a real, circuit-protected adapter wired at the composition root. *(G2)*
+- [ ] The AI layer runs real model inference behind the redaction/eval/prompt-registry controls. *(G2)*
+- [ ] Humans operate the system — including every review queue — through `apps/web`. *(G3)*
+- [ ] Traces and metrics export to real backends; the audit log is immutable and queryable. *(G4)*
+- [x] The edge is hardened (auth-global guards, rate limiting, CORS, headers, validated config/secrets). *(G0)*
+- [~] CI runs build+lint+test+smoke; releases publish images and deploy via a migration-gated pipeline. *(G0 — build+lint+test+smoke+publish+migration-gated staging deploy done; progressive/canary delivery & tested rollback are G5.)*
+- [ ] Documented RPO/RTO are met in a game-day failover, and load tests sustain the §34 scale targets with SLOs green. *(G4)*
+
+---
+
+*Prepared as a principal-architect gap review. Every finding is traceable to a cited file and line; the domain core is a genuine asset and the remediation is predominantly adapter-implementation-and-wiring behind seams that already exist.*
