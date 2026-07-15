@@ -18,6 +18,7 @@ export default defineConfig({
       '@relaygrid/providers': pkg('packages/providers/src/index.ts'),
       '@relaygrid/db': pkg('packages/db/src/index.ts'),
       '@relaygrid/app-core': pkg('packages/app-core/src/index.ts'),
+      '@relaygrid/workflow-client': pkg('packages/workflow-client/src/index.ts'),
     },
   },
   test: {

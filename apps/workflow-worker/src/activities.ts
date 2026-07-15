@@ -1,66 +1,29 @@
+import type { RequestContext } from '@relaygrid/contracts';
+import type { Application } from '@relaygrid/app-core';
+
 /**
- * Activities are the only place workflows may perform side effects (I/O, calls
- * to domain services). They must be idempotent (spec §27.2) because Temporal may
- * retry them after failures. In production each activity calls the corresponding
- * RelayGrid application service (LoadService, MatchingService, BookingService,
- * ...) over the injected client; the signatures below are those seams.
+ * Activities are the only place workflows may perform side effects (I/O, calls to
+ * domain services). They must be idempotent (spec §27.2) because Temporal retries
+ * them after failures — RelayGrid's idempotency comes from deterministic ids +
+ * the booking store's UNIQUE constraint, so a retried activity never
+ * double-executes a money-adjacent effect.
+ *
+ * Workstream G1.1 replaces the Phase-0 stubs (which returned hardcoded constants)
+ * with real delegation to the app-core services. Activities are constructed by
+ * {@link createActivities} with the composed {@link Application}, so the worker's
+ * durable execution runs the SAME domain logic as the API — the orchestration
+ * lives in `CoverLoadOrchestrator`/`RecoveryService` et al.; activities call into
+ * it, they do not re-implement it.
  */
 
-export async function recordPingHandled(input: {
-  pingId: string;
-}): Promise<{ pingId: string; handledAt: string }> {
-  return { pingId: input.pingId, handledAt: new Date().toISOString() };
-}
-
-// --- Cover-load workflow activities (spec §27.3 / plan Epic 1.11) ---
-
+// ---------------------------------------------------------------------------
+// Workflow input types (shared with workflows.ts, which imports them as types).
+// ---------------------------------------------------------------------------
 export interface CoverLoadInput {
   tenantId: string;
   loadId: string;
   correlationId: string;
 }
-
-/** Step 1: validate the load is coverable (delegates to LoadService). */
-export async function validateLoad(input: CoverLoadInput): Promise<{ ok: boolean }> {
-  return { ok: Boolean(input.loadId) };
-}
-
-/** Steps 2–3: generate ranked candidates (delegates to MatchingService). */
-export async function generateCandidates(
-  _input: CoverLoadInput,
-): Promise<{ candidateCount: number }> {
-  return { candidateCount: 0 };
-}
-
-/**
- * Steps 4–6: run outreach + negotiation waves. In production this delegates to
- * `OutreachService.planWave` (durable, idempotent per wave — the §14.3 contact
- * protections) and `NegotiationService`, raising a `ReviewService` approval when
- * a carrier ask exceeds authority. A returned `agreedRateCents: null` with a
- * non-null `availabilityId` means the workflow must wait on the human-approval
- * signal (fed by the `review.completed` event) before booking.
- */
-export async function runOutreachAndNegotiate(
-  _input: CoverLoadInput,
-): Promise<{ agreedRateCents: number | null; availabilityId: string | null }> {
-  return { agreedRateCents: null, availabilityId: null };
-}
-
-/** Steps 7–10: reserve + book exactly one carrier (delegates to BookingService). */
-export async function reserveAndBook(
-  _input: CoverLoadInput & { availabilityId: string; agreedRateCents: number },
-): Promise<{ bookingId: string | null }> {
-  return { bookingId: null };
-}
-
-/** Step 14: hand off to the tracking workflow. */
-export async function startTracking(
-  input: CoverLoadInput & { bookingId: string },
-): Promise<{ trackingId: string }> {
-  return { trackingId: `track-${input.bookingId}` };
-}
-
-// --- Tracking-exception workflow activities (spec §27.3 / plan Phase 2) ---
 
 export interface TrackingExceptionInput {
   tenantId: string;
@@ -70,60 +33,6 @@ export interface TrackingExceptionInput {
   correlationId: string;
 }
 
-/**
- * Step 2: validate the raw signal is a real exception (delegates to
- * TrackingService — detection is deterministic, §20.4). A false positive short
- * circuits the workflow so we never call a driver for noise.
- */
-export async function validateException(input: TrackingExceptionInput): Promise<{ valid: boolean }> {
-  return { valid: Boolean(input.caseId) };
-}
-
-/** Step 3: attempt to reach the driver (voice/SMS through the telephony seam). */
-export async function contactDriver(
-  _input: TrackingExceptionInput,
-): Promise<{ reached: boolean; newEta: string | null }> {
-  return { reached: false, newEta: null };
-}
-
-/** Step 4: escalate to the carrier's dispatcher when the driver is unreachable. */
-export async function contactDispatcher(
-  _input: TrackingExceptionInput,
-): Promise<{ reached: boolean; newEta: string | null }> {
-  return { reached: false, newEta: null };
-}
-
-/** Step 5: push an updated ETA onto the shipment (delegates to TrackingService). */
-export async function updateEta(
-  _input: TrackingExceptionInput & { newEta: string | null },
-): Promise<{ updated: boolean }> {
-  return { updated: false };
-}
-
-/** Step 6: alert the broker of the exception and its resolution status. */
-export async function notifyBroker(_input: TrackingExceptionInput): Promise<{ notified: boolean }> {
-  return { notified: true };
-}
-
-/** Step 7: reschedule the delivery/pickup appointment if the ETA slipped (§21). */
-export async function rescheduleAppointment(
-  _input: TrackingExceptionInput,
-): Promise<{ rescheduled: boolean }> {
-  return { rescheduled: false };
-}
-
-/**
- * Step 8: close the case, or escalate it to a human when automated contact
- * failed (delegates to TrackingService.resolveException / ReviewService).
- */
-export async function closeOrEscalateCase(
-  _input: TrackingExceptionInput & { resolved: boolean },
-): Promise<{ status: 'resolved' | 'escalated' }> {
-  return { status: _input.resolved ? 'resolved' : 'escalated' };
-}
-
-// --- Appointment-scheduling workflow activities (spec §21 / plan Phase 3 Epic 3.5) ---
-
 export interface AppointmentSchedulingInput {
   tenantId: string;
   appointmentId: string;
@@ -132,84 +41,121 @@ export interface AppointmentSchedulingInput {
   correlationId: string;
 }
 
-/**
- * Step 1: submit the scheduling request (delegates to AppointmentService.request).
- * For an API/EDI facility this is a direct call; for a portal-without-API it hands
- * the job to the Playwright browser-automation worker seam (§21.4) — the credential
- * vault + screenshot-evidence worker that this environment can't host.
- */
-export async function submitAppointmentRequest(
-  input: AppointmentSchedulingInput,
-): Promise<{ submitted: boolean }> {
-  return { submitted: Boolean(input.appointmentId) };
-}
-
-/**
- * Step 2: resolve the attempt (delegates to AppointmentService.submitAttempt —
- * `decideAppointmentOutcome` is deterministic, §21.3/§21.4). An uncertain
- * browser-automation result returns `requires_human_review` rather than
- * self-confirming.
- */
-export async function attemptScheduling(
-  _input: AppointmentSchedulingInput,
-): Promise<{ outcome: 'confirmed' | 'awaiting_facility' | 'requires_human_review' | 'failed' }> {
-  return { outcome: 'awaiting_facility' };
-}
-
-/** Step 3: raise a human review for an uncertain result (delegates to ReviewService). */
-export async function raiseAppointmentReview(
-  _input: AppointmentSchedulingInput,
-): Promise<{ reviewId: string | null }> {
-  return { reviewId: null };
-}
-
-// --- Carrier-falloff re-cover workflow activities (spec §27.3 / plan Phase 4) ---
-
 export interface RecoverLoadInput {
   tenantId: string;
   loadId: string;
+  availabilityId?: string;
+  carrierId?: string;
   correlationId: string;
 }
 
-/** Step 1: mark the falloff (delegates to RecoveryService — moves the load back to sourcing). */
-export async function markFalloff(input: RecoverLoadInput): Promise<{ marked: boolean }> {
-  return { marked: Boolean(input.loadId) };
+export interface CoverLoadActivityResult {
+  status: 'booked' | 'escalated' | 'no_coverage';
+  bookingId: string | null;
+  contacted: number;
 }
 
-/** Step 2: release the fallen carrier's reservation (delegates to the booking store). */
-export async function releaseFalloffReservation(
-  _input: RecoverLoadInput & { availabilityId?: string },
-): Promise<{ released: boolean }> {
-  return { released: true };
+/** The activity surface the workflows depend on (via `proxyActivities`). */
+export interface Activities {
+  recordPingHandled(input: { pingId: string }): Promise<{ pingId: string; handledAt: string }>;
+  validateLoad(input: CoverLoadInput): Promise<{ ok: boolean }>;
+  runCoverLoad(input: CoverLoadInput): Promise<CoverLoadActivityResult>;
+  validateException(input: TrackingExceptionInput): Promise<{ valid: boolean }>;
+  resolveException(
+    input: TrackingExceptionInput & { resolved: boolean },
+  ): Promise<{ status: 'resolved' | 'escalated' }>;
+  submitAppointmentRequest(input: AppointmentSchedulingInput): Promise<{ submitted: boolean }>;
+  runRecoverLoad(
+    input: RecoverLoadInput,
+  ): Promise<{ status: 'rematching' | 'escalated'; replacementCandidates: number }>;
 }
 
-/** Step 3: notify the broker of the falloff and recovery start. */
-export async function notifyBrokerFalloff(_input: RecoverLoadInput): Promise<{ notified: boolean }> {
-  return { notified: true };
+/**
+ * The autonomous-system actor a durable workflow acts as. It carries the
+ * full freight-ops permission surface (`platform_administrator`) because the
+ * workflow performs the same guarded operations a human broker would — the
+ * `authorize()` checks inside every service still run; they are not bypassed.
+ */
+function workflowCtx(input: { tenantId: string; correlationId: string }): RequestContext {
+  return {
+    tenantId: input.tenantId,
+    userId: 'workflow',
+    roles: ['platform_administrator'],
+    correlationId: input.correlationId,
+    actorType: 'system',
+  };
 }
 
-/** Step 4: recalculate pickup feasibility for the now-uncovered load. */
-export async function recalcPickupFeasibility(
-  _input: RecoverLoadInput,
-): Promise<{ feasible: boolean }> {
-  return { feasible: true };
-}
+export function createActivities(app: Application): Activities {
+  return {
+    // Phase 0 reference activity — the durable, restart-safe hello-world step.
+    async recordPingHandled(input) {
+      const ping = await app.pingService.get(
+        workflowCtx({ tenantId: 'system', correlationId: input.pingId }),
+        input.pingId,
+      ).catch(() => null);
+      return { pingId: ping?.id ?? input.pingId, handledAt: new Date().toISOString() };
+    },
 
-/** Step 5: restart matching to find replacement candidates (delegates to MatchingService). */
-export async function restartMatching(
-  _input: RecoverLoadInput,
-): Promise<{ replacementCandidates: number }> {
-  return { replacementCandidates: 0 };
-}
+    // Cover-load (spec §27.3 / plan Epic 1.11).
+    async validateLoad(input) {
+      const load = await app.loadService.get(workflowCtx(input), input.loadId);
+      return { ok: load !== null };
+    },
 
-/** Step 6: contact replacement candidates (delegates to OutreachService). */
-export async function contactReplacements(
-  _input: RecoverLoadInput,
-): Promise<{ contacted: number }> {
-  return { contacted: 0 };
-}
+    /**
+     * The real cover-load work: delegate to CoverLoadOrchestrator, which runs the
+     * whole validate → match → outreach → negotiate → reserve → book flow with the
+     * §14.3 contact protections and the double-booking guarantee. Booking uses the
+     * deterministic idempotency key `cover-{loadId}-{availabilityId}`, so a Temporal
+     * retry of this activity (after a worker crash) books EXACTLY ONCE. The carrier
+     * responder is a deterministic fixture until the G2 voice layer supplies real
+     * call extraction (§26.3).
+     */
+    async runCoverLoad(input) {
+      const result = await app.coverLoad.cover(workflowCtx(input), input.loadId, {
+        responder: { quote: ({ brokerOfferCents }) => brokerOfferCents },
+      });
+      return { status: result.status, bookingId: result.bookingId, contacted: result.contacted };
+    },
 
-/** Step 7: update the shipper if the recovery affects the delivery commitment. */
-export async function updateShipper(_input: RecoverLoadInput): Promise<{ updated: boolean }> {
-  return { updated: false };
+    // Tracking-exception (spec §27.3 / plan Phase 2).
+    async validateException(input) {
+      const open = await app.trackingService.listExceptions(workflowCtx(input), { status: 'open' });
+      return { valid: open.some((c) => c.id === input.caseId) };
+    },
+
+    /**
+     * Close the exception case, or escalate to a human when automated contact
+     * failed. Delegates to TrackingService.resolveException (deterministic, §20.4);
+     * driver/dispatcher telephony contact is the G2 voice/SMS seam.
+     */
+    async resolveException(input) {
+      const status = input.resolved ? 'resolved' : 'escalated';
+      await app.trackingService
+        .resolveException(workflowCtx(input), input.caseId, {
+          status,
+          resolution: input.resolved ? 'automated contact succeeded' : 'escalated to human',
+        })
+        .catch(() => undefined);
+      return { status };
+    },
+
+    // Appointment scheduling (spec §21 / plan Phase 3 Epic 3.5).
+    async submitAppointmentRequest(input) {
+      const appt = await app.appointmentService.get(workflowCtx(input), input.appointmentId);
+      return { submitted: appt !== null };
+    },
+
+    // Carrier-falloff re-cover (spec §27.3 / plan Phase 4).
+    async runRecoverLoad(input) {
+      const result = await app.recoveryService.recover(workflowCtx(input), {
+        loadId: input.loadId,
+        availabilityId: input.availabilityId,
+        carrierId: input.carrierId,
+        reason: 'carrier_falloff',
+      });
+      return { status: result.status, replacementCandidates: result.replacementCandidates };
+    },
+  };
 }

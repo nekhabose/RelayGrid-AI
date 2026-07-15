@@ -13,7 +13,7 @@ import { corsOptions, rateLimiter, securityHeaders } from './common/security';
  * ships.
  */
 export async function createNestApp(config: ApiConfig): Promise<NestExpressApplication> {
-  const app = composeApplication(config);
+  const app = await composeApplication(config);
   const nest = await NestFactory.create<NestExpressApplication>(AppModule.forRoot(app, config), {
     logger: false,
   });

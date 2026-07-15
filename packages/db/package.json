@@ -20,6 +20,7 @@
     "@relaygrid/app-core": "workspace:*",
     "@relaygrid/contracts": "workspace:*",
     "@relaygrid/domain": "workspace:*",
+    "@relaygrid/events": "workspace:*",
     "drizzle-orm": "^0.38.2",
     "pg": "^8.13.1"
   },

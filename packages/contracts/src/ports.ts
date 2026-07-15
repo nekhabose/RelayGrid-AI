@@ -57,6 +57,32 @@ export interface EventBus {
   subscribe(type: string, handler: (event: EventEnvelope) => Promise<void> | void): void;
 }
 
+/**
+ * Message broker port (spec §28.4, §30) — the cross-process transport the
+ * transactional-outbox relay drains staged events onto (SQS/SNS/Kafka in
+ * production, in-memory for dev/test). The outbox in Postgres is the durability
+ * boundary; the broker is at-least-once downstream delivery. A publish that
+ * throws is retried by the relay; after the relay's max attempts the event is
+ * dead-lettered rather than blocking the queue head.
+ */
+export interface Broker {
+  publish(event: EventEnvelope): Promise<void>;
+  /** Route an event the relay could not deliver to the dead-letter sink. */
+  deadLetter(event: EventEnvelope, reason: string): Promise<void>;
+}
+
+/**
+ * Transactional outbox port (spec §28.4, §30). `stage` enrolls an event in the
+ * SAME unit of work as the state change it results from — implementations take a
+ * transaction handle so the row commits or rolls back atomically with the write.
+ * A separate relay later drains staged rows to the {@link Broker}, guaranteeing
+ * no event is lost if the process crashes after commit and no phantom event is
+ * emitted if the state change rolls back.
+ */
+export interface Outbox<Tx = unknown> {
+  stage(tx: Tx, event: EventEnvelope): Promise<void>;
+}
+
 export interface StartWorkflowOptions {
   workflowId: string;
   tenantId: string;

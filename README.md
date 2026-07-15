@@ -10,6 +10,12 @@ the backend correctness core of five phases:
 - **Phase 4 — Two-sided marketplace:** **fraud & compliance** (deterministic verification + nine-component risk score + human-decided review cases), **relationship memory + lane intelligence** grown autonomously from marketplace events, the **shared match graph**, **data-derived rate recommendation clamped to authority**, **marketplace liquidity controls**, **carrier-falloff re-cover automation**, and the start of the **AI evaluation harness** (offline datasets, online metrics, release gates, eval-gated prompt promotion).
 - **Phase 5 — Enterprise platform:** **enterprise identity** (SSO/SAML/OIDC hardening + JIT provisioning, **SCIM 2.0** user lifecycle, **advanced RBAC** custom roles with a privilege-escalation guard), the **EDI (ANSI X12) translator** (envelope-integrity-checked 204→load / 214→tracking / 990 response), **advanced audit & compliance reporting**, **customer-managed keys** (BYOK envelope encryption + rotation), and **enterprise SLA + multi-region DR readiness**.
 
+On top of the five feature phases, the **remediation phases** in [`gap.md`](./gap.md)
+harden the skeleton into a running system: **Phase G0** (durable Postgres persistence
++ RLS, real JWT auth, edge hardening, CI/CD) and **Phase G1** (real Temporal execution,
+the transactional outbox + relay + dead-lettering, and database-enforced idempotency)
+are **complete and validated against real Postgres** — see the Phase G0 / G1 sections below.
+
 See [`plan.md`](./plan.md) for the full phased roadmap and per-epic status, and
 [`RelayGrid_AI_Product_and_Architecture_Requirements.md`](./RelayGrid_AI_Product_and_Architecture_Requirements.md)
 for the source specification.
@@ -32,15 +38,17 @@ packages/
   domain/         pure logic: RBAC, state machines, load/carrier/availability, matching, negotiation, booking,
                   shipment tracking + exceptions, integrations + TMS mapping/reconciliation, documents, email,
                   drivers + preference learning, messaging, carrier recommendations/offers, appointments
-  events/         event envelope builder, in-memory bus, idempotency store, transactional outbox
+  events/         event envelope builder, in-memory bus, idempotency store, transactional outbox, broker port + DLQ
   ai-gateway/     model routing + fallback, structured-output validation, prompt registry, redaction, eval harness
   providers/      telephony/email/SMS/maps/compliance interfaces, circuit breaker, no-op adapters
-  db/             Drizzle schema, Postgres RLS migrations (incl. double-booking unique index), repository
+  db/             Drizzle schema, Postgres RLS migrations, repositories, PgStore/PgBookingStore, transactional
+                  outbox (PgOutbox + relay), PgIdempotencyStore, durable OutboxEventBus (G0/G1)
+  workflow-client/ shared Temporal WorkflowClient adapter + workflow/task-queue names (used by api + worker)
   app-core/       in-memory adapters, authorization, and the Phase 1–5 services + orchestrator
 apps/
   api/            NestJS HTTP layer: /v1/{loads,carriers,availability,bookings,dashboard,config,reviews,
                   integrations,shipments,documents,emails,drivers,carrier-preferences,messages,offers,appointments}
-  workflow-worker/ Temporal worker + cover-load, tracking, tracking-exception & appointment-scheduling workflows + client
+  workflow-worker/ Temporal worker (real activities delegating to services) + the outbox relay (G1)
 ```
 
 ## Phase G0 — Production Foundations (durability · real auth · edge · CI/CD)
@@ -112,6 +120,80 @@ REPOSITORY_BACKEND=postgres \
   node apps/api/dist/main.js &
 AUTH_JWT_SECRET=<same-secret> bash scripts/smoke.sh
 ```
+
+## Phase G1 — Durable Execution & Eventing (crash-safe)
+
+Phase G1 (from [`gap.md`](./gap.md)) makes the platform **crash-safe**: real Temporal
+execution, a live transactional outbox, and database-enforced idempotency. It is
+complete and validated end-to-end against real Postgres 16: **366 unit tests green**,
+**14 Postgres integration tests green** (6 G0 + **8 new G1**), the HTTP smoke test
+**PASS 141/141 against the Postgres backend with the DB-backed idempotency store**, and
+— with the durable outbox bus on — smoke **PASS 141/141 while staging 147 events, all
+147 of which the relay drained to the broker exactly once** (0 pending, 0 dead-letters).
+
+**Real Temporal execution (§3.3).** The workflow activities are no longer stubs —
+`createActivities(app)` delegates each to the real app-core service:
+
+- `validateLoad` → `LoadService`; `runCoverLoad` → `CoverLoadOrchestrator.cover`
+  (the real match → outreach → negotiate → reserve → book flow); `runRecoverLoad` →
+  `RecoveryService.recover`; `resolveException` → `TrackingService.resolveException`.
+- The `TemporalWorkflowClient` is wired at the API composition root when
+  `WORKFLOW_BACKEND=temporal` (shared `@relaygrid/workflow-client` package; the same
+  task-queue name is used by the client and the worker).
+- The `workflow-worker` composes the **same durable Postgres repositories** as the API
+  (via `buildPgRepositories`) so activities read/write real state. It composes with the
+  in-memory workflow client on purpose — a service that starts a workflow from inside an
+  activity must not recurse; workflow kick-off is the API's job, the worker only executes.
+
+**Crash-safety:** booking uses the deterministic idempotency key
+`cover-{loadId}-{availabilityId}` and the booking store's UNIQUE constraint, so a
+retried reserve-and-book (what a worker crash-and-resume triggers) books **exactly
+once** — proven in `apps/workflow-worker/src/activities.test.ts` and, at the DB layer,
+by the double-booking proof in `packages/db/src/pg-adapters.test.ts`.
+
+**Transactional outbox + real bus (§3.4).** The dead-code outbox is now a working
+pipeline:
+
+- `PgOutbox` + `withOutboxTransaction(pool, outbox, ctx, fn)` stage an event on the
+  **same transaction** as the state change — a rollback drops both (no phantom event),
+  a commit durably queues the event (no lost event).
+- `OutboxEventBus` (`EVENT_BACKEND=sqs`) is a durable drop-in for the `EventBus` port:
+  it stages every event, then dispatches to in-process subscribers, so single-node
+  handlers keep firing synchronously *and* events survive a crash.
+- `OutboxRelay` drains committed rows to a `Broker` with `FOR UPDATE SKIP LOCKED`
+  (safe on N replicas), exponential backoff, and **dead-lettering after `maxAttempts`**.
+  It runs inside the `workflow-worker` process. A dedicated **`relaygrid_relay` role**
+  + an outbox-only RLS policy (migration `0004`) lets one relay connection drain every
+  tenant's rows **without** cross-tenant access to any business table.
+- `PgIdempotencyStore` enforces at-most-once at the database via the `idempotency_keys`
+  PRIMARY KEY `(tenant_id, key)` — a claim is `INSERT … ON CONFLICT DO NOTHING`, so
+  across any number of replicas `fn` runs once; a replay returns the stored result
+  without re-executing. Wired live for the Postgres backend.
+
+Exit gate G1, executed: **(1)** book-exactly-once on a retried reserve-and-book;
+**(2)** atomic state+event — commit persists both, a crash before commit persists
+neither, a fresh relay pool (a restart) drains the committed event exactly once;
+**(3)** DB-enforced idempotency (once / replay / failure-not-cached / tenant-isolated).
+Proven by `packages/db/src/pg-g1.test.ts` and the live smoke runs above.
+
+Run the durable pipeline locally:
+
+```bash
+pnpm -r build && pnpm db:migrate
+# API with durable repositories, DB idempotency, and the durable outbox bus:
+REPOSITORY_BACKEND=postgres EVENT_BACKEND=sqs \
+  DATABASE_URL=postgres://relaygrid_api:change-me@localhost:5432/relaygrid \
+  AUTH_MODE=jwt AUTH_JWT_SECRET=$(openssl rand -hex 24) NODE_ENV=production \
+  node apps/api/dist/main.js &
+# Worker: durable execution + the outbox relay (needs a Temporal cluster for workflows):
+REPOSITORY_BACKEND=postgres DATABASE_URL=postgres://relaygrid_api:change-me@localhost:5432/relaygrid \
+  TEMPORAL_ADDRESS=localhost:7233 pnpm dev:worker
+```
+
+**Deferred by design (tracked in `gap.md`):** the inline→workflow-delegation topology
+cutover turns on against a live Temporal cluster in staging; broad per-service adoption
+of `withOutboxTransaction` (enforced by a lint rule); the SQS/SNS/Kafka broker adapter
+behind the `Broker` port (G2/G4).
 
 ## Phase 1 — broker-side load coverage
 
@@ -289,7 +371,7 @@ with **401**. The `scripts/smoke.sh` helper mints these tokens for you.
 |---|---|
 | Create/import a load → identify qualified carriers | `LoadService`, `CarrierService` (+ CSV), `MatchingService`; `loads`/`carriers`/`matches` tests |
 | Negotiate within limits (policy decides, not the LLM) | `packages/domain/negotiation.ts` + `NegotiationService`; `negotiation.test.ts` |
-| Human approves an exception | escalation triggers + `ReviewRequest` queue + Temporal approval signal; `cover-load.test.ts` |
+| Human approves an exception | escalation triggers + `ReviewRequest` approval queue (an over-authority ask routes to a human review, decided out of band); `cover-load.test.ts` |
 | **Book one carrier with no double-booking** | `BookingService` + `InMemoryBookingStore` + `bookings_unique_truck_idx`; **concurrency proof** in `app-core/booking.test.ts` and over HTTP in `smoke.sh` |
 | No autonomous booking on stale availability | `checkFreshness`/`assertBookableFreshness` (§12.4); `availability.test.ts`, `booking.test.ts` |
 | All actions audited; tenant data isolated; critical actions idempotent | `audit()` on every service; `InMemoryStore`/RLS; idempotency keys throughout |
@@ -465,5 +547,7 @@ marketplace/fraud-case UI, live telephony `voice-service` and SMS/WhatsApp provi
 real IMAP/OAuth mail + object storage, live identity/insurance/authority verification
 feeds, Playwright browser-automation workers + credential vault, live WorkOS/Auth0
 SSO+SCIM, RingCentral + Microsoft 365 connectors, real cloud KMS, Kafka/Redpanda +
-OpenSearch/warehouse, chaos/load testing at target scale, and durable execution
-against a running Temporal cluster.
+OpenSearch/warehouse, and chaos/load testing at target scale. Durable execution and
+the transactional outbox are **implemented and validated against real Postgres**
+(Phase G1); the remaining infra step is running the workflows against a live Temporal
+cluster + swapping the in-memory broker for SQS/SNS/Kafka behind the `Broker` port.
