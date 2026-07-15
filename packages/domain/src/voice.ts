@@ -44,3 +44,20 @@ export type CallExtraction = z.infer<typeof CallExtractionSchema>;
 
 /** Prompt id registered in the ai-gateway prompt registry for call extraction. */
 export const CALL_EXTRACTION_PROMPT_ID = 'voice.call.extract';
+
+/** Outcomes that may carry a bookable rate quote from the carrier. */
+const QUOTABLE_OUTCOMES: readonly CallOutcome[] = ['interested', 'counteroffer', 'booked'];
+
+/**
+ * Reduce a schema-validated call extraction to the single transactional fact the
+ * negotiation engine is allowed to consume: the carrier's asking rate in cents,
+ * or `null` when no bookable number was stated. This is the §26.7 guardrail
+ * expressed in code — a rate only crosses into negotiation when the carrier
+ * actually quoted one on an interested/counteroffer/booked outcome. Every other
+ * outcome (no_answer, voicemail, not_interested, opt_out, technical_failure, …)
+ * yields `null`, so the agent can never invent a price, date, or authority fact.
+ */
+export function extractionToQuote(extraction: CallExtraction): number | null {
+  if (!QUOTABLE_OUTCOMES.includes(extraction.outcome)) return null;
+  return extraction.rateCents;
+}

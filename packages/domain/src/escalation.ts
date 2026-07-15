@@ -1,3 +1,5 @@
+import { ConflictError } from '@relaygrid/contracts';
+
 /**
  * Human-in-the-loop escalation triggers (spec §24.1). Detection is deterministic
  * so a low-confidence, out-of-authority, or ambiguous situation always routes to
@@ -71,7 +73,8 @@ export type ReviewStatus = (typeof REVIEW_STATUSES)[number];
 
 export type ReviewKind = 'rate_approval' | 'high_risk_booking' | 'autonomous_override';
 
-/** An item in the approval queue (spec §24.3). */
+/** An item in the approval queue (spec §24.3). Versioned for optimistic locking
+ * (§18.4) so two operators can never decide the same review concurrently. */
 export interface ReviewRequest {
   id: string;
   tenantId: string;
@@ -82,5 +85,65 @@ export interface ReviewRequest {
   requestedAt: string;
   decidedAt: string | null;
   decidedBy: string | null;
+  /** Optional rate the operator approved (rate_approval reviews, §24.3). */
+  approvedRateCents: number | null;
   context: Record<string, unknown>;
+  version: number;
+}
+
+export interface NewReviewInput {
+  id: string;
+  tenantId: string;
+  kind: ReviewKind;
+  loadId: string;
+  triggers: EscalationTrigger[];
+  now: string;
+  context?: Record<string, unknown>;
+}
+
+/** Create a pending approval-queue item (spec §24.3). */
+export function createReview(input: NewReviewInput): ReviewRequest {
+  return {
+    id: input.id,
+    tenantId: input.tenantId,
+    kind: input.kind,
+    loadId: input.loadId,
+    triggers: input.triggers,
+    status: 'pending',
+    requestedAt: input.now,
+    decidedAt: null,
+    decidedBy: null,
+    approvedRateCents: null,
+    context: input.context ?? {},
+    version: 1,
+  };
+}
+
+export interface ReviewDecisionInput {
+  approve: boolean;
+  decidedBy: string;
+  now: string;
+  /** Required when approving a rate_approval review. */
+  approvedRateCents?: number;
+}
+
+/**
+ * Apply a human decision to a review, bumping the version. Deciding anything but
+ * a `pending` review is a conflict — the guard here is the last line of defense
+ * behind the service's optimistic-lock update, so a double-decision can never
+ * silently overwrite the first.
+ */
+export function decideReview(review: ReviewRequest, decision: ReviewDecisionInput): ReviewRequest {
+  if (review.status !== 'pending') {
+    // ConflictError (code 'conflict') maps to HTTP 409 at the edge.
+    throw new ConflictError(`review ${review.id} is already ${review.status}`);
+  }
+  return {
+    ...review,
+    status: decision.approve ? 'approved' : 'rejected',
+    decidedAt: decision.now,
+    decidedBy: decision.decidedBy,
+    approvedRateCents: decision.approve ? (decision.approvedRateCents ?? null) : null,
+    version: review.version + 1,
+  };
 }

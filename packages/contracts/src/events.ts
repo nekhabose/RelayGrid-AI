@@ -25,6 +25,7 @@ export const EVENT_TYPES = [
   'risk.detected',
   'review.requested',
   'review.completed',
+  'broker_config.updated',
   // Phase 0 reference-flow event
   'ping.created',
 ] as const;

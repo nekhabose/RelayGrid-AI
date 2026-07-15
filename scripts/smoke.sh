@@ -15,6 +15,9 @@ mint() {
 TOKEN_A=$(mint '{"userId":"u1","tenantId":"tenant-a","roles":["dispatcher"]}')
 TOKEN_B=$(mint '{"userId":"u2","tenantId":"tenant-b","roles":["dispatcher"]}')
 TOKEN_DRIVER=$(mint '{"userId":"u3","tenantId":"tenant-a","roles":["driver"]}')
+# Operations managers hold broker_config:manage + reviews:decide (dispatchers do not).
+TOKEN_MGR=$(mint '{"userId":"m1","tenantId":"tenant-a","roles":["operations_manager"]}')
+TOKEN_MGR_B=$(mint '{"userId":"m2","tenantId":"tenant-b","roles":["operations_manager"]}')
 
 check() { # name expected actual
   if [ "$2" = "$3" ]; then
@@ -134,6 +137,38 @@ check "dashboard books >= 1"        "1" "$(printf '%s' "$DASH" | sed -n 's/.*"bo
 check "cross-tenant load read -> 404" "404" "$(status GET "/v1/loads/$LOAD_ID" "$TOKEN_B")"
 # 10. Booking requires the loads:book permission.
 check "driver cannot book -> 403"   "403" "$(status POST /v1/bookings "$TOKEN_DRIVER" "$(book_body "$LOAD_ID")")"
+
+# ---------------------------------------------------------------------------
+# Phase 1 — broker config (Epic 1.1), approval queue (1.9), dashboard (1.12).
+# ---------------------------------------------------------------------------
+echo "Phase 1 broker config, approval queue & dashboard"
+
+CONFIG_BODY='{"legalName":"RelayGrid Brokerage","maxRateUsd":2500,"approvalThresholdUsd":2200,"maxAutonomousNegotiationUsd":300}'
+
+# Broker config is a tenant singleton, gated by broker_config:manage.
+check "config unset -> 404"          "404" "$(status GET /v1/config "$TOKEN_MGR")"
+check "dispatcher cannot set config -> 403" "403" "$(status PUT /v1/config "$TOKEN_A" "$CONFIG_BODY")"
+check "manager sets config -> 200"   "200" "$(status PUT /v1/config "$TOKEN_MGR" "$CONFIG_BODY")"
+CFG=$(curl -s "$BASE/v1/config" -H "authorization: Bearer $TOKEN_MGR")
+check "config version is 1"          "1" "$(printf '%s' "$CFG" | sed -n 's/.*"version":\([0-9]*\).*/\1/p')"
+CFG2=$(curl -s -X PUT "$BASE/v1/config" -H "authorization: Bearer $TOKEN_MGR" -H 'content-type: application/json' -d "$CONFIG_BODY")
+check "config re-put bumps to v2"    "2" "$(printf '%s' "$CFG2" | sed -n 's/.*"version":\([0-9]*\).*/\1/p')"
+check "config rejects threshold>max -> 400" "400" "$(status PUT /v1/config "$TOKEN_MGR" '{"legalName":"X","maxRateUsd":100,"approvalThresholdUsd":9999,"maxAutonomousNegotiationUsd":50}')"
+check "config isolated per tenant -> 404" "404" "$(status GET /v1/config "$TOKEN_MGR_B")"
+
+# Approval queue (§24.3), gated by reviews:decide.
+check "dispatcher cannot list reviews -> 403" "403" "$(status GET /v1/reviews "$TOKEN_A")"
+check "manager lists reviews -> 200" "200" "$(status GET /v1/reviews "$TOKEN_MGR")"
+check "review queue starts empty"    "[]" "$(curl -s "$BASE/v1/reviews" -H "authorization: Bearer $TOKEN_MGR")"
+check "decide missing review -> 404" "404" "$(status POST /v1/reviews/does-not-exist/decision "$TOKEN_MGR" '{"approve":true}')"
+
+# Dashboard read completeness (§41.1).
+DASH2=$(curl -s "$BASE/v1/dashboard" -H "authorization: Bearer $TOKEN_A")
+check "dashboard exposes pendingApprovals" "yes" "$(printf '%s' "$DASH2" | grep -q pendingApprovals && echo yes || echo no)"
+check "dashboard exposes activeCampaigns"  "yes" "$(printf '%s' "$DASH2" | grep -q activeCampaigns && echo yes || echo no)"
+check "dashboard reviews queue gated -> 403" "403" "$(status GET /v1/dashboard/reviews "$TOKEN_A")"
+check "manager reads dashboard reviews -> 200" "200" "$(status GET /v1/dashboard/reviews "$TOKEN_MGR")"
+check "dashboard activity feed -> 200" "200" "$(status GET /v1/dashboard/activity "$TOKEN_A")"
 
 echo "-------------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"

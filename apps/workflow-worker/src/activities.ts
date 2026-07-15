@@ -32,7 +32,14 @@ export async function generateCandidates(
   return { candidateCount: 0 };
 }
 
-/** Steps 4–6: run outreach + negotiation waves (delegates to the orchestrator). */
+/**
+ * Steps 4–6: run outreach + negotiation waves. In production this delegates to
+ * `OutreachService.planWave` (durable, idempotent per wave — the §14.3 contact
+ * protections) and `NegotiationService`, raising a `ReviewService` approval when
+ * a carrier ask exceeds authority. A returned `agreedRateCents: null` with a
+ * non-null `availabilityId` means the workflow must wait on the human-approval
+ * signal (fed by the `review.completed` event) before booking.
+ */
 export async function runOutreachAndNegotiate(
   _input: CoverLoadInput,
 ): Promise<{ agreedRateCents: number | null; availabilityId: string | null }> {

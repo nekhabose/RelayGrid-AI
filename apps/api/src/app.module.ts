@@ -12,6 +12,8 @@ import { CarriersController } from './carriers/carriers.controller';
 import { AvailabilityController } from './availability/availability.controller';
 import { BookingsController } from './bookings/bookings.controller';
 import { DashboardController } from './dashboard/dashboard.controller';
+import { BrokerConfigController } from './broker-config/broker-config.controller';
+import { ReviewsController } from './reviews/reviews.controller';
 
 @Module({})
 export class AppModule {
@@ -26,6 +28,8 @@ export class AppModule {
         CarriersController,
         AvailabilityController,
         BookingsController,
+        BrokerConfigController,
+        ReviewsController,
         DashboardController,
       ],
       providers: [

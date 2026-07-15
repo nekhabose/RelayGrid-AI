@@ -1,15 +1,16 @@
 import { NotFoundError, type Repository, type RequestContext } from '@relaygrid/contracts';
 import {
-  canContact,
   detectEscalations,
   initialState,
+  type BrokerConfig,
   type BusinessHours,
   type CampaignState,
+  type EscalationTrigger,
   type Load,
   type MatchResult,
   type NegotiationPolicy,
   type NegotiationState,
-  type ReviewRequest,
+  type OutreachTarget,
 } from '@relaygrid/domain';
 import { DoubleBookingError, ReservationConflictError } from '@relaygrid/domain';
 import { withSpan } from '@relaygrid/observability';
@@ -19,6 +20,8 @@ import type { LoadService } from './load-service';
 import type { MatchingService } from './matching-service';
 import type { NegotiationService } from './negotiation-service';
 import type { BookingService } from './booking-service';
+import type { OutreachService } from './outreach-service';
+import type { ReviewService } from './review-service';
 
 /**
  * A stand-in for the outbound voice agent (plan Epic 1.7): given the broker's
@@ -62,7 +65,10 @@ export interface CoverLoadDeps extends ServiceDeps {
   matchingService: MatchingService;
   negotiationService: NegotiationService;
   bookingService: BookingService;
-  reviews: Repository<ReviewRequest>;
+  outreachService: OutreachService;
+  reviewService: ReviewService;
+  /** Tenant broker configuration (spec §9) — the policy the flow reads. */
+  brokerConfigs: Repository<BrokerConfig>;
 }
 
 const OPEN_24_7: BusinessHours = {
@@ -89,7 +95,10 @@ export class CoverLoadOrchestrator {
   ): Promise<CoverLoadResult> {
     return withSpan('CoverLoadOrchestrator.cover', async () => {
       authorize(ctx, 'loads:book', ctx.tenantId);
-      const hours = options.businessHours ?? OPEN_24_7;
+      // Resolve effective policy: explicit options win, then broker config (§9), then safe defaults.
+      const config = await this.deps.brokerConfigs.findById(ctx, ctx.tenantId);
+      const effective = this.resolveOptions(options, config);
+      const hours = effective.businessHours ?? OPEN_24_7;
       const now = this.deps.clock.now();
       const escalations: string[] = [];
 
@@ -99,7 +108,7 @@ export class CoverLoadOrchestrator {
       // Drive the lifecycle to a matching-capable state.
       load = await this.advanceTo(ctx, load, 'matching');
       const matches = await this.deps.matchingService.generate(ctx, loadId, {
-        freshnessMaxAgeMs: options.freshnessMaxAgeMs,
+        freshnessMaxAgeMs: effective.freshnessMaxAgeMs,
       });
       const eligible = matches.filter((m) => m.eligible);
       load = await this.advanceTo(ctx, load, 'sourcing');
@@ -114,27 +123,34 @@ export class CoverLoadOrchestrator {
         paused: false,
       };
 
+      // Plan the outreach wave through the §14.3 contact protections (Epic 1.6).
+      const byAvailability = new Map(eligible.map((m) => [m.availabilityId, m]));
+      const targets: OutreachTarget[] = eligible.map((m) => ({
+        carrierId: m.carrierId,
+        availabilityId: m.availabilityId,
+        blocked: config?.blockedCarrierIds.includes(m.carrierId) ?? false,
+        optedOut: false,
+      }));
+      const { wave } = await this.deps.outreachService.planWave(ctx, {
+        loadId,
+        targets,
+        campaign,
+        hours,
+        now,
+        waveSize: effective.waveSize ?? targets.length,
+      });
+
       let contacted = 0;
-      for (const match of eligible) {
-        const contact = canContact(
-          {
-            carrierId: match.carrierId,
-            availabilityId: match.availabilityId,
-            blocked: false,
-            optedOut: false,
-          },
-          campaign,
-          hours,
-          now,
-        );
-        if (!contact.allowed) continue;
+      for (const target of wave) {
+        const match = byAvailability.get(target.availabilityId);
+        if (!match) continue;
 
         campaign.contacted.add(match.carrierId);
         campaign.negotiatingAvailabilities.add(match.availabilityId);
         campaign.attempts += 1;
         contacted += 1;
 
-        const outcome = await this.negotiateAndBook(ctx, load, match, options, escalations);
+        const outcome = await this.negotiateAndBook(ctx, load, match, effective, escalations);
         campaign.negotiatingAvailabilities.delete(match.availabilityId);
         if (outcome) {
           await audit(this.deps, ctx, {
@@ -219,10 +235,15 @@ export class CoverLoadOrchestrator {
         return this.tryBook(ctx, load, match, decision.rateCents, options);
       }
       if (decision.type === 'escalate') {
-        await this.raiseReview(ctx, load, triggers.length ? triggers : ['rate_exceeds_authority'], {
-          carrierId: match.carrierId,
-          availabilityId: match.availabilityId,
-          carrierAskCents: ask,
+        await this.deps.reviewService.raise(ctx, {
+          kind: 'rate_approval',
+          loadId: load.id,
+          triggers: triggers.length ? triggers : (['rate_exceeds_authority'] as EscalationTrigger[]),
+          context: {
+            carrierId: match.carrierId,
+            availabilityId: match.availabilityId,
+            carrierAskCents: ask,
+          },
         });
         escalations.push(decision.reason);
         return null;
@@ -262,25 +283,24 @@ export class CoverLoadOrchestrator {
     }
   }
 
-  private async raiseReview(
-    ctx: RequestContext,
-    load: Load,
-    triggers: ReviewRequest['triggers'],
-    context: Record<string, unknown>,
-  ): Promise<void> {
-    const review: ReviewRequest = {
-      id: this.deps.ids.uuid(),
-      tenantId: ctx.tenantId,
-      kind: 'rate_approval',
-      loadId: load.id,
-      triggers,
-      status: 'pending',
-      requestedAt: this.deps.clock.now().toISOString(),
-      decidedAt: null,
-      decidedBy: null,
-      context,
+  /**
+   * Merge caller options over the tenant's broker configuration (spec §9), so an
+   * explicit override always wins, an unset value falls back to configured policy
+   * (business hours, freshness age, autonomous-negotiation ceiling, approval
+   * threshold), and finally to a safe default. This is where Epic 1.1 config
+   * actually governs the autonomous cover-load flow.
+   */
+  private resolveOptions(options: CoverLoadOptions, config: BrokerConfig | null): CoverLoadOptions {
+    if (!config) return options;
+    return {
+      ...options,
+      businessHours: options.businessHours ?? config.businessHours,
+      freshnessMaxAgeMs: options.freshnessMaxAgeMs ?? config.freshnessMaxAgeMs,
+      maxAutonomousIncrementCents:
+        options.maxAutonomousIncrementCents ?? config.maxAutonomousNegotiation.cents,
+      humanApprovalThresholdCents:
+        options.humanApprovalThresholdCents ?? config.approvalThreshold.cents,
     };
-    await this.deps.reviews.insert(ctx, review);
   }
 
   private async advanceTo(ctx: RequestContext, load: Load, to: Load['status']): Promise<Load> {

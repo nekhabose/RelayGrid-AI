@@ -10,6 +10,7 @@ import type {
   WorkflowClient,
 } from '@relaygrid/contracts';
 import type {
+  BrokerConfig,
   Carrier,
   Load,
   Ping,
@@ -34,6 +35,9 @@ import { AvailabilityService } from './availability-service';
 import { MatchingService } from './matching-service';
 import { NegotiationService } from './negotiation-service';
 import { BookingService } from './booking-service';
+import { BrokerConfigService } from './broker-config-service';
+import { ReviewService } from './review-service';
+import { OutreachService } from './outreach-service';
 import { CoverLoadOrchestrator } from './cover-load-orchestrator';
 import type { ServiceDeps } from './service-context';
 
@@ -51,13 +55,17 @@ export interface Application {
   matchingService: MatchingService;
   negotiationService: NegotiationService;
   bookingService: BookingService;
+  brokerConfigService: BrokerConfigService;
+  reviewService: ReviewService;
+  outreachService: OutreachService;
   coverLoad: CoverLoadOrchestrator;
   ports: {
     pings: Repository<Ping>;
     loads: MutableRepository<Load>;
     carriers: MutableRepository<Carrier>;
     availability: MutableRepository<TruckAvailability>;
-    reviews: Repository<ReviewRequest>;
+    brokerConfigs: MutableRepository<BrokerConfig>;
+    reviews: MutableRepository<ReviewRequest>;
     bookings: BookingStore;
     events: EventBus;
     workflows: WorkflowClient;
@@ -77,7 +85,8 @@ export interface BuildOptions {
   loads?: MutableRepository<Load>;
   carriers?: MutableRepository<Carrier>;
   availability?: MutableRepository<TruckAvailability>;
-  reviews?: Repository<ReviewRequest>;
+  brokerConfigs?: MutableRepository<BrokerConfig>;
+  reviews?: MutableRepository<ReviewRequest>;
   bookings?: BookingStore;
   events?: EventBus;
   workflows?: WorkflowClient;
@@ -98,7 +107,8 @@ export function buildApplication(options: BuildOptions = {}): Application {
   const loads = options.loads ?? new InMemoryStore<Load>();
   const carriers = options.carriers ?? new InMemoryStore<Carrier>();
   const availability = options.availability ?? new InMemoryStore<TruckAvailability>();
-  const reviews = options.reviews ?? new InMemoryRepository<ReviewRequest>();
+  const brokerConfigs = options.brokerConfigs ?? new InMemoryStore<BrokerConfig>();
+  const reviews = options.reviews ?? new InMemoryStore<ReviewRequest>();
   const bookings = options.bookings ?? new InMemoryBookingStore();
 
   const base: ServiceDeps = { events, workflows, audit, idempotency, ids, clock, logger };
@@ -110,13 +120,18 @@ export function buildApplication(options: BuildOptions = {}): Application {
   const matchingService = new MatchingService({ ...base, loads, carriers, availability });
   const negotiationService = new NegotiationService(base);
   const bookingService = new BookingService({ ...base, loads, availability, bookings });
+  const brokerConfigService = new BrokerConfigService({ ...base, brokerConfigs });
+  const reviewService = new ReviewService({ ...base, reviews });
+  const outreachService = new OutreachService(base);
   const coverLoad = new CoverLoadOrchestrator({
     ...base,
     loadService,
     matchingService,
     negotiationService,
     bookingService,
-    reviews,
+    outreachService,
+    reviewService,
+    brokerConfigs,
   });
 
   return {
@@ -127,12 +142,16 @@ export function buildApplication(options: BuildOptions = {}): Application {
     matchingService,
     negotiationService,
     bookingService,
+    brokerConfigService,
+    reviewService,
+    outreachService,
     coverLoad,
     ports: {
       pings,
       loads,
       carriers,
       availability,
+      brokerConfigs,
       reviews,
       bookings,
       events,

@@ -1,4 +1,4 @@
-import { Controller, Get, Inject, Req, UseGuards } from '@nestjs/common';
+import { Controller, Get, Inject, Query, Req, UseGuards } from '@nestjs/common';
 import type { AuditRecord } from '@relaygrid/contracts';
 import type { Application } from '@relaygrid/app-core';
 import { APP_TOKEN } from '../app.tokens';
@@ -6,9 +6,24 @@ import { AuthGuard } from '../common/auth.guard';
 import { RbacGuard, RequirePermission } from '../common/rbac.guard';
 import type { AuthedRequest } from '../common/request-context';
 
+/** Load statuses that mean an active coverage campaign is in flight. */
+const ACTIVE_STATUSES = ['matching', 'sourcing', 'negotiating'];
+const OPEN_STATUSES = ['open', ...ACTIVE_STATUSES];
+const BOOKED_STATUSES = ['booked', 'dispatched'];
+
+/** Audit actions that represent autonomous agent activity (spec §41.1). */
+const AGENT_ACTIONS = new Set([
+  'outreach.plan_wave',
+  'negotiation.decide',
+  'review.raise',
+  'review.decide',
+  'coverload.complete',
+]);
+
 /**
  * Broker dashboard & audit browsing (plan Epic 1.12, spec §41.1/§8.6). Read-only
- * aggregations over the tenant's loads, bookings, and the immutable audit log.
+ * aggregations over the tenant's loads, coverage campaigns, approval queue, and
+ * the immutable audit log — the data surface the (deferred) web UI renders.
  */
 @Controller('v1/dashboard')
 @UseGuards(AuthGuard, RbacGuard)
@@ -23,25 +38,65 @@ export class DashboardController {
     const byStatus: Record<string, number> = {};
     for (const load of loads) byStatus[load.status] = (byStatus[load.status] ?? 0) + 1;
 
-    const open = loads.filter((l) => ['open', 'matching', 'sourcing', 'negotiating'].includes(l.status));
-    const booked = loads.filter((l) => l.status === 'booked' || l.status === 'dispatched');
+    const open = loads.filter((l) => OPEN_STATUSES.includes(l.status));
+    const booked = loads.filter((l) => BOOKED_STATUSES.includes(l.status));
+    const active = loads.filter((l) => ACTIVE_STATUSES.includes(l.status));
+
+    // Tenant-scoped repository read (a lightweight count, not the gated queue).
+    const reviews = await this.app.ports.reviews.list(ctx);
+    const pendingApprovals = reviews.filter((r) => r.status === 'pending').length;
+
     return {
       totalLoads: loads.length,
       openLoads: open.length,
       bookedLoads: booked.length,
+      activeCampaigns: active.length,
+      pendingApprovals,
       loadsByStatus: byStatus,
       uncovered: open.map((l) => ({ id: l.id, reference: l.reference, status: l.status })),
     };
   }
 
+  /** Approval queue view (spec §24.3) — fully gated by `reviews:decide`. */
+  @Get('reviews')
+  @RequirePermission('reviews:decide')
+  async reviews(@Req() req: AuthedRequest) {
+    const pending = await this.app.reviewService.list(req.ctx!, { status: 'pending' });
+    return pending.map((r) => ({
+      id: r.id,
+      kind: r.kind,
+      loadId: r.loadId,
+      triggers: r.triggers,
+      requestedAt: r.requestedAt,
+      context: r.context,
+    }));
+  }
+
+  /** Recent autonomous agent activity feed (spec §41.1) derived from the audit log. */
+  @Get('activity')
+  @RequirePermission('loads:read')
+  async activity(@Req() req: AuthedRequest, @Query('limit') limit?: string) {
+    const ctx = req.ctx!;
+    const max = Math.min(Math.max(Number(limit) || 50, 1), 200);
+    return this.auditFor(ctx.tenantId)
+      .filter((a) => AGENT_ACTIONS.has(a.action))
+      .slice(-max)
+      .reverse()
+      .map((a) => ({
+        action: a.action,
+        resourceType: a.resourceType,
+        resourceId: a.resourceId,
+        outcome: a.outcome,
+        actorId: a.actorId,
+        occurredAt: a.occurredAt,
+        metadata: a.metadata,
+      }));
+  }
+
   @Get('audit')
   @RequirePermission('loads:read')
   async audit(@Req() req: AuthedRequest) {
-    const ctx = req.ctx!;
-    const sink = this.app.ports.audit as { all?: () => readonly AuditRecord[] };
-    const all = sink.all ? sink.all() : [];
-    return all
-      .filter((a) => a.tenantId === ctx.tenantId)
+    return this.auditFor(req.ctx!.tenantId)
       .slice(-100)
       .map((a) => ({
         action: a.action,
@@ -51,5 +106,11 @@ export class DashboardController {
         actorId: a.actorId,
         occurredAt: a.occurredAt,
       }));
+  }
+
+  private auditFor(tenantId: string): readonly AuditRecord[] {
+    const sink = this.app.ports.audit as { all?: () => readonly AuditRecord[] };
+    const all = sink.all ? sink.all() : [];
+    return all.filter((a) => a.tenantId === tenantId);
   }
 }

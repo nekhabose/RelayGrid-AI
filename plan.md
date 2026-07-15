@@ -22,10 +22,10 @@ Per scoping decisions: **Phase 0 (Foundations) + Phase 1 (Broker load coverage)*
 | Phase | Status | Notes |
 |---|---|---|
 | Phase 0 — Foundations | ✅ Done | Production-shaped skeleton; guarded ping flow proven end to end (auth→policy→domain→event→workflow→audit), tenant isolation + idempotency tests. |
-| Phase 1 — Broker load coverage | 🟡 Partial | **Backend correctness core complete and tested** — loads, carriers, availability+freshness, matching, negotiation, and the **double-booking-safe** booking + cover-load workflow all run end to end (`/v1/*` API + smoke test). Remaining: web dashboard UI (`apps/web`), live telephony voice-service, and durable Temporal wave execution against a running cluster. |
+| Phase 1 — Broker load coverage | 🟡 Backend complete | **Entire backend correctness core complete and tested** — loads, carriers, availability+freshness, matching, negotiation, booking (double-booking-safe), cover-load workflow, **broker configuration**, **outreach wave orchestration**, the **voice-extraction guardrail**, and the **human-in-the-loop approval queue** all run end to end (`/v1/*` API + smoke test). Three items remain, each needing real infrastructure this environment can't host: web dashboard UI (`apps/web`), live telephony `voice-service`, and durable Temporal wave execution against a running cluster. |
 | Phases 2–5 | ⬜ Not started | Strategic outlines only. |
 
-**Verification at a glance (as of this revision):** `pnpm -r build` clean · `pnpm lint` clean · `pnpm test` → **90 passing** (65 domain unit + 25 app-core/infra incl. the double-booking concurrency proof) · `pnpm smoke` → **19/19** HTTP checks incl. the double-booking `409` proven over HTTP.
+**Verification at a glance (as of this revision):** `pnpm -r build` clean · `pnpm lint` clean · `pnpm test` → **117 passing** (74 domain unit + 43 app-core/infra incl. the double-booking concurrency proof) · `pnpm smoke` → **35/35** HTTP checks incl. the double-booking `409`, broker-config versioning/isolation, and the RBAC-gated approval queue proven over HTTP.
 
 ---
 
@@ -139,7 +139,7 @@ These are non-negotiable and must be present from Phase 1 features onward, not r
 
 ---
 
-# Phase 1 — Broker-Side Load Coverage (detailed, = spec §42 Phase 1) — 🟡 In progress (backend core complete)
+# Phase 1 — Broker-Side Load Coverage (detailed, = spec §42 Phase 1) — 🟡 Backend complete (UI / live telephony / running cluster deferred)
 
 **Goal:** A broker can create/import a load, the system finds qualified carriers, calls them, extracts structured responses, negotiates within limits, escalates to a human, and books exactly one carrier without double-booking — all audited and recoverable. This directly satisfies the §43 MVP acceptance criteria.
 
@@ -147,22 +147,23 @@ These are non-negotiable and must be present from Phase 1 features onward, not r
 
 | Epic | Status | Delivered |
 |---|---|---|
-| 1.1 Broker onboarding & config | 🟡 Partial | `packages/domain/broker-config.ts` (operational + agent config, business-hours gate) with tests. Config service/endpoint + channel connection: not yet. |
+| 1.1 Broker onboarding & config | ✅ Done | `broker-config.ts` domain (operational + agent config, business-hours gate) + `BrokerConfigService` (tenant singleton, optimistic versioning) + `GET/PUT /v1/config` + tests; the cover-load flow now **reads config** for hours/freshness/authority. Live channel connection (§9.3) deferred with telephony/email provisioning. |
 | 1.2 Carrier database | ✅ Done | `Carrier` domain + `CarrierService` (manual + CSV import) + `/v1/carriers*` + tests. |
 | 1.3 Load management | ✅ Done | `Load` domain (validation §11.3, versioning §11.5, lifecycle state machine §11.4) + `LoadService` + `/v1/loads*` + tests. |
 | 1.4 Truck availability | ✅ Done | `TruckAvailability` domain incl. **freshness §12.4** (expiry, dedupe newest-wins, no-book-on-stale) + `AvailabilityService` + `/v1/availability*` + tests. |
 | 1.5 Matching engine | ✅ Done | Deterministic hard-constraint + soft-scoring pipeline (§13) + `MatchingService` + `/v1/loads/:id/matches` + tests. LLM explanation is an injectable hook (never affects rank). |
-| 1.6 Outreach orchestration | 🟡 Partial | Contact protections/waves/stop-conditions (§14.3–14.4) in domain + tests, exercised by the orchestrator. Durable Temporal wave loop: activity seam scaffolded, not yet run against a cluster. |
-| 1.7 Outbound voice agent | 🟡 Partial (scaffold) | Structured call-extraction schema + outcome taxonomy (§15.6/§26.3) via the ai-gateway. Telephony `voice-service` app not yet built; a `CarrierResponder` seam stands in for the orchestrator/tests. |
+| 1.6 Outreach orchestration | 🟡 Backend complete | `OutreachService.planWave` applies the §14.3 contact protections, emits `outreach.started`, evaluates §14.4 stop conditions, and now **drives the cover-load campaign** with business hours sourced from broker config; unit-tested. Durable Temporal wave loop: activity seam documented, not yet run against a cluster. |
+| 1.7 Outbound voice agent | 🟡 Backend seam complete | `extractionToQuote` encodes the **§26.7 no-invented-facts guardrail** (a rate crosses into negotiation only from a schema-validated interested/counteroffer/booked extraction); `ExtractionResponder` drives the full cover-load negotiation from `CallExtraction`s end to end in tests. Live telephony `voice-service` app still deferred. |
 | 1.8 Negotiation engine | ✅ Done | State machine + rule-based policy (§18.1/§18.3 — LLM proposes, policy decides) + `NegotiationService` with full §18.5 audit + tests. |
-| 1.9 Human-in-the-loop | 🟡 Partial | Escalation triggers (§24.1) + approval-queue `ReviewRequest` (§24.3) in domain; orchestrator raises reviews; Temporal approval **signal** wired. Operator workspace UI deferred (no `apps/web` yet). |
+| 1.9 Human-in-the-loop | ✅ Done (backend) | Escalation triggers (§24.1) + approval-queue lifecycle (`createReview`/`decideReview`) + `ReviewService` (raise/list/get/decide) with **optimistic-lock double-decide guard (409)** + `review.requested`/`review.completed` events + `/v1/reviews*` + dashboard queue + tests; Temporal approval **signal** wired. Operator workspace UI deferred (no `apps/web`). |
 | 1.10 Booking & rate confirmation | ✅ Done | **Double-booking-safe** booking (§45.2): idempotency + exclusive reservation lock + unique booking constraint + optimistic version. `BookingService` + `/v1/bookings` + DB unique index + concurrency test proving exactly-one. |
-| 1.11 Cover-load workflow | ✅ Done | `CoverLoadOrchestrator` ties 1.5→1.10, tested end to end; Temporal `coverLoadWorkflow` (durable, retryable, human-signal-aware). |
-| 1.12 Broker dashboard & audit | 🟡 Partial | Read APIs `/v1/dashboard` (open/booked loads, status breakdown) + `/v1/dashboard/audit` (immutable log browse). Web UI deferred. |
+| 1.11 Cover-load workflow | ✅ Done | `CoverLoadOrchestrator` ties 1.5→1.10, now composed from `OutreachService`/`ReviewService`/broker config, tested end to end; Temporal `coverLoadWorkflow` (durable, retryable, human-signal-aware). |
+| 1.12 Broker dashboard & audit | ✅ Done (backend) | Read APIs `/v1/dashboard` (open/booked/active loads, status breakdown, **pending approvals**), `/v1/dashboard/reviews` (gated approval queue), `/v1/dashboard/activity` (agent-action feed), `/v1/dashboard/audit` (immutable log browse). Web UI deferred. |
 
-### Epic 1.1 — Broker onboarding & configuration (spec §9) — 🟡 Partial
+### Epic 1.1 — Broker onboarding & configuration (spec §9) — ✅ Done (channel connection deferred)
 - Brokerage profile (§9.1), operational config (§9.2: max rate, min margin, preferred/blocked carriers, approval thresholds), agent config (§9.4: voice, disclosure, max autonomous negotiation amount, business hours).
-- Connect communication channels (§9.3) via provider abstractions.
+- **Delivered:** `BrokerConfigService` stores the config as a tenant singleton (row id = `tenantId`) with optimistic versioning; `GET/PUT /v1/config` gated by `broker_config:manage`; `createBrokerConfig` validates `approvalThreshold ≤ maxRate`; the cover-load flow reads config for business hours, freshness age, autonomous-negotiation ceiling, and approval threshold.
+- Connect communication channels (§9.3) via provider abstractions — **deferred** (provisioned with the telephony/email adapters).
 - **Modules:** `identity`, `integrations`. **Data:** broker profile, policy, agent-config tables.
 
 ### Epic 1.2 — Carrier database (spec §10.1–10.3) — ✅ Done
@@ -188,13 +189,15 @@ These are non-negotiable and must be present from Phase 1 features onward, not r
 - SLOs (§13.5): candidates < 2s, ranked < 5s.
 - **Module:** `matching`. Deterministic scoring in `packages/domain` (unit-tested); LLM used only for natural-language *explanation* generation via structured output.
 
-### Epic 1.6 — Outreach orchestration (spec §14) — 🟡 Partial
+### Epic 1.6 — Outreach orchestration (spec §14) — 🟡 Backend complete (durable loop deferred)
 - Campaign model (§14.1), wave strategy (§14.2), **contact protections (§14.3 — no duplicate/blocked/opted-out/off-hours contact, no simultaneous negotiation for one truck)**, stop conditions (§14.4).
-- Runs as a **Temporal workflow** so waves, retries, and waits are durable.
+- **Delivered:** `OutreachService.planWave` applies every §14.3 protection (returning a reason per skipped target), emits `outreach.started`, and `evaluateStop` covers §14.4; the cover-load orchestrator now composes the wave through it with business hours from broker config. Unit-tested.
+- Runs as a **Temporal workflow** so waves, retries, and waits are durable — the activity seam is documented (`runOutreachAndNegotiate`); running it against a live cluster is deferred.
 - **Module:** `outreach`.
 
-### Epic 1.7 — Outbound voice agent (spec §15) — 🟡 Partial (scaffold)
-- `voice-service`: outbound sourcing/negotiation calls via Vapi/LiveKit + Twilio behind the telephony abstraction.
+### Epic 1.7 — Outbound voice agent (spec §15) — 🟡 Backend seam complete (telephony app deferred)
+- **Delivered:** `extractionToQuote(CallExtraction)` is the §26.7 guardrail in code — a rate reaches negotiation only from a schema-validated `interested`/`counteroffer`/`booked` extraction, never from free text; `ExtractionResponder` adapts any `CallExtractionSource` (fixture, simulator, future voice-service) into the orchestrator's `CarrierResponder` and drives the full cover-load negotiation from extractions end to end in tests.
+- `voice-service`: outbound sourcing/negotiation calls via Vapi/LiveKit + Twilio behind the telephony abstraction — **deferred** (needs live telephony).
 - Streaming ASR/TTS, barge-in, VAD, latency targets (§15.5: first response < 1.5s).
 - Conversation flow (§15.4): identify → intent → context → confirm critical details → execute approved tools → summarize → record commitments → follow-up → transfer on low confidence; AI disclosure per config.
 - **Structured call extraction** (§26.3): outcome taxonomy (§15.6), rate/date/entity extraction — all schema-validated; the agent may **never invent** load, rate, appointment, or authority facts (§26.7).
@@ -207,7 +210,8 @@ These are non-negotiable and must be present from Phase 1 features onward, not r
 - Full negotiation audit (§18.5).
 - **Module:** `negotiation`.
 
-### Epic 1.9 — Human-in-the-loop (spec §24) — 🟡 Partial
+### Epic 1.9 — Human-in-the-loop (spec §24) — ✅ Done (operator UI deferred)
+- **Delivered:** approval-queue lifecycle in the domain (`createReview`/`decideReview`, version-bumped, `ConflictError` on a re-decide); `ReviewService` (raise/list/get/decide) authorizes `reviews:decide`, updates under an optimistic-lock version check, and emits `review.requested`/`review.completed` (the workflow's approval signal); `GET /v1/reviews`, `GET /v1/reviews/:id`, `POST /v1/reviews/:id/decision`; the cover-load flow raises reviews through it; unit + HTTP tested.
 - Escalation triggers (§24.1: rate exceeds authority, low confidence, verification fail, ambiguity, tool failure).
 - **Operator workspace** (§24.2): live call state, transcript, summary, identified caller, load, carrier, availability, negotiation history, risk alerts, suggested response, tool history, transfer/override controls.
 - **Approval queue** (§24.3): rate approval, high-risk booking, autonomous-action override.
@@ -224,10 +228,11 @@ These are non-negotiable and must be present from Phase 1 features onward, not r
 ### Epic 1.11 — Cover-load workflow (spec §27.3) — ✅ Done
 - The orchestrating Temporal workflow tying 1.5→1.10 together: validate load → generate candidates → outreach wave → await responses → negotiate → reserve → rate confirmation → await acceptance → confirm booking → start tracking. Durable, retryable, cancellable, human-signal-aware.
 
-### Epic 1.12 — Broker dashboard & audit (spec §41.1, §8.6) — 🟡 Partial
+### Epic 1.12 — Broker dashboard & audit (spec §41.1, §8.6) — ✅ Done (web UI deferred)
+- **Delivered:** `GET /v1/dashboard` (totals, open/booked/active-campaign counts, pending-approval count, status breakdown, uncovered list), `GET /v1/dashboard/reviews` (approval queue, gated by `reviews:decide`), `GET /v1/dashboard/activity` (autonomous agent-action feed from the audit log), `GET /v1/dashboard/audit` (immutable log browse). All tenant-scoped.
 - Dashboard: open/uncovered loads, active outreach, active negotiations, suggested carriers, approvals, agent activity, booking metrics.
-- Conversation inbox (§41.3) for calls: transcript, AI summary, outcome, follow-up.
-- Audit browsing UI over the immutable audit log.
+- Conversation inbox (§41.3) for calls: transcript, AI summary, outcome, follow-up — arrives with the `voice-service` (call records) and the web UI.
+- Audit browsing UI over the immutable audit log — the read API is done; the UI (`apps/web`) is deferred.
 
 ### Phase 1 acceptance (maps 1:1 to spec §43)
 Broker creates/imports a load → system identifies qualified carriers → calls them → extracts structured responses → negotiates within limits → human approves an exception → reserves & books one carrier with **no double-booking** → generates a rate confirmation → **all actions audited** → failed workflows retry safely → operator sees live + historical activity → **tenant data isolated** → critical actions idempotent → platform recovers from provider timeouts.
