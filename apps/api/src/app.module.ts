@@ -27,6 +27,12 @@ import { FraudController } from './fraud/fraud.controller';
 import { RelationshipsController } from './relationships/relationships.controller';
 import { MarketplaceController } from './marketplace/marketplace.controller';
 import { RecoveryController } from './recovery/recovery.controller';
+import { EnterpriseIdentityController } from './enterprise/enterprise-identity.controller';
+import { ScimController } from './scim/scim.controller';
+import { EdiController } from './edi/edi.controller';
+import { AuditReportController } from './enterprise/audit-report.controller';
+import { KeysController } from './enterprise/keys.controller';
+import { SlaController } from './enterprise/sla.controller';
 
 @Module({})
 export class AppModule {
@@ -56,6 +62,12 @@ export class AppModule {
         RelationshipsController,
         MarketplaceController,
         RecoveryController,
+        EnterpriseIdentityController,
+        ScimController,
+        EdiController,
+        AuditReportController,
+        KeysController,
+        SlaController,
         DashboardController,
       ],
       providers: [

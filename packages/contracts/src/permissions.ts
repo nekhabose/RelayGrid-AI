@@ -61,6 +61,13 @@ export const PERMISSIONS = [
   // Phase 4 permissions (two-sided marketplace)
   'marketplace:read',
   'recovery:manage',
+  // Phase 5 permissions (enterprise platform)
+  'scim:provision', // SCIM 2.0 user lifecycle (service-account style)
+  'identity:manage', // IdP config, JIT rules, custom RBAC roles (§8)
+  'audit:report', // advanced audit / compliance reporting (§8.6)
+  'keys:manage', // customer-managed encryption keys (§32.1)
+  'sla:read', // enterprise SLA + DR readiness reporting (§33.1, §33.4)
+  'edi:process', // EDI interchange ingestion (§25)
   // Phase 0 reference-flow permissions
   'ping:create',
   'ping:read',

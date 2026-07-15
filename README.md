@@ -8,6 +8,7 @@ the backend correctness core of five phases:
 - **Phase 2 — TMS & tracking:** the **integration platform + TMS connector** (idempotent webhook sync + reconciliation), **shipment tracking** (lifecycle + deterministic exception handling), **document/PoD capture**, and the **email agent** — plus the tracking-exception Temporal workflow.
 - **Phase 3 — Carrier dispatcher side:** **driver profiles + assignment gate**, **carrier preference learning**, the **SMS/WhatsApp messaging platform** (consent/opt-out/quiet-hours), **carrier-facing load recommendations + offers + carrier-initiated negotiation**, **appointment scheduling** (with the uncertain-automation → human-review guardrail), and the carrier dashboard read surface.
 - **Phase 4 — Two-sided marketplace:** **fraud & compliance** (deterministic verification + nine-component risk score + human-decided review cases), **relationship memory + lane intelligence** grown autonomously from marketplace events, the **shared match graph**, **data-derived rate recommendation clamped to authority**, **marketplace liquidity controls**, **carrier-falloff re-cover automation**, and the start of the **AI evaluation harness** (offline datasets, online metrics, release gates, eval-gated prompt promotion).
+- **Phase 5 — Enterprise platform:** **enterprise identity** (SSO/SAML/OIDC hardening + JIT provisioning, **SCIM 2.0** user lifecycle, **advanced RBAC** custom roles with a privilege-escalation guard), the **EDI (ANSI X12) translator** (envelope-integrity-checked 204→load / 214→tracking / 990 response), **advanced audit & compliance reporting**, **customer-managed keys** (BYOK envelope encryption + rotation), and **enterprise SLA + multi-region DR readiness**.
 
 See [`plan.md`](./plan.md) for the full phased roadmap and per-epic status, and
 [`RelayGrid_AI_Product_and_Architecture_Requirements.md`](./RelayGrid_AI_Product_and_Architecture_Requirements.md)
@@ -35,7 +36,7 @@ packages/
   ai-gateway/     model routing + fallback, structured-output validation, prompt registry, redaction, eval harness
   providers/      telephony/email/SMS/maps/compliance interfaces, circuit breaker, no-op adapters
   db/             Drizzle schema, Postgres RLS migrations (incl. double-booking unique index), repository
-  app-core/       in-memory adapters, authorization, and the Phase 1–4 services + orchestrator
+  app-core/       in-memory adapters, authorization, and the Phase 1–5 services + orchestrator
 apps/
   api/            NestJS HTTP layer: /v1/{loads,carriers,availability,bookings,dashboard,config,reviews,
                   integrations,shipments,documents,emails,drivers,carrier-preferences,messages,offers,appointments}
@@ -293,21 +294,92 @@ cases and the agent-activity feed includes the Phase 4 autonomous actions.
 | AI evaluation harness maturation (§37) | `packages/ai-gateway/evaluation.ts` + eval-gated `PromptRegistry.promote`/`rollback`; `evaluation.test.ts` |
 | No invented transactional facts (§26.7) | rate recs derived-and-clamped, risk scores deterministic, memory event-derived; proven in unit + smoke tests |
 
-Run the whole flow: `pnpm test` (292 tests) and, against a running API,
-`pnpm smoke` (107 HTTP checks incl. the double-booking `409`, idempotent TMS webhook
+## Phase 5 — enterprise platform
+
+Enterprise readiness and scale. Same architecture as Phases 1–4 — pure domain
+logic + guarded services + `/v1/*` surface — with five backend cores:
+
+- **Enterprise identity (§8).** `enterprise-identity.ts` covers SSO/SAML/OIDC
+  hardening (an IdP config with **enforced-SSO domains** and an attribute→role
+  mapping), **JIT provisioning** (`rolesFromAssertion` maps a validated assertion
+  to roles, falling back to a least-privilege default so a first login is never
+  stranded or over-granted), the **SCIM 2.0** managed-user lifecycle
+  (`provisionUser`/`replaceUser`/`setUserActive` — create-or-replace is idempotent
+  per `externalId`, and deactivation is one-way with a conflict guard so a
+  double-delete never silently reactivates), and **advanced RBAC**: tenant-defined
+  custom roles composed of base permissions, bounded by a **privilege-escalation
+  guard** (a custom role can never exceed the union of its derived-from base roles)
+  and resolved into an effective permission set. IdP/role management needs
+  `identity:manage`; SCIM + JIT run under the `scim:provision` service permission.
+- **EDI (ANSI X12) translation (§25).** `edi.ts` is a deterministic codec.
+  `parseX12` discovers delimiters from the fixed-width ISA header and **validates
+  envelope integrity** (ISA/IEA, GS/GE, and ST/SE control numbers and segment
+  counts), rejecting a malformed interchange rather than guessing. `mapEdi204ToLoad`
+  turns a Motor Carrier Load Tender into a load (equipment-code table, S5/N4/G62
+  stop loops); `mapEdi214ToTracking` turns a Shipment Status Message into a tracking
+  event (a status-code table that leaves an unknown code unmapped rather than
+  inventing a status); `buildEdi990` generates the accept/decline response.
+  `EdiService` wires these through `LoadService` (idempotent per interchange
+  control number) and `TrackingService`, gated by `edi:process`.
+- **Advanced audit & compliance reporting (§8.6).** `audit-report.ts` rolls the
+  immutable audit log up **deterministically** — by outcome/action/actor-type, with
+  top-actor ranking, denial rate, and financial-action / state-change /
+  autonomous-vs-human counts over a time window — and flags reproducible anomalies
+  (denial spikes, per-actor repeated denials, autonomous-financial surges) with
+  explicit, tunable thresholds. Pulling a report is itself a `audit:report`-gated,
+  audited action.
+- **Customer-managed keys (§32.1).** `encryption.ts` models BYOK envelope
+  encryption: RelayGrid stores only a **reference** to the customer's KEK and
+  per-version **wrapped** DEKs — never key material. `rotateKeyRing` retires the
+  active version and appends a new one while **retaining old versions**, so
+  ciphertext written under an old key stays decryptable. Encrypt/decrypt run
+  through a `KmsProvider` seam (a deterministic `MockKms` here, real AWS/GCP/Azure
+  KMS in production) whose MAC fails when decrypting with a revoked/wrong KEK — the
+  CMK guarantee. Gated by `keys:manage`.
+- **Enterprise SLA & multi-region DR readiness (§33.1/§33.4).** `sla.ts` evaluates
+  a measurement window against a contracted target — per-objective met/breached plus
+  the **uptime error budget consumed** — and classifies DR readiness from RPO/RTO,
+  healthy-region count, and drill freshness (`ready`/`degraded`/`not_ready`). Gated
+  by `sla:read`.
+
+A tenant-scoped `/v1/enterprise/identity/*`, `/v1/scim/v2/Users*`, `/v1/edi/*`,
+`/v1/enterprise/audit/*`, `/v1/enterprise/keys/*`, and `/v1/enterprise/sla/*`
+expose these. Phase 5 introduces **no new durable Temporal workflow** — its features
+are configuration / enterprise-readiness surfaces, not long-running freight
+processes.
+
+## How Phase 5 satisfies the §42 Phase 5 goals
+
+| Goal | Where |
+|---|---|
+| SSO/SAML/OIDC hardening + JIT provisioning (§8.1–8.3) | `packages/domain/enterprise-identity.ts` (`createIdpConfig`, `isSsoEnforced`, `rolesFromAssertion`) + `EnterpriseIdentityService`; `enterprise-identity.test.ts`, `enterprise-platform.test.ts` |
+| SCIM 2.0 user lifecycle (§8.1) | `provisionUser`/`replaceUser`/`setUserActive` + `scimProvision`/`scimDeactivate` + `/v1/scim/v2/Users*`; unit + smoke tests |
+| Advanced RBAC: custom roles + privilege-escalation guard (§8.5) | `createCustomRole`/`resolveEffectivePermissions` + `defineRole`; `enterprise-identity.test.ts` |
+| EDI (ANSI X12) 204 / 214 / 990 (§25) | `packages/domain/edi.ts` (`parseX12`, `mapEdi204ToLoad`, `mapEdi214ToTracking`, `buildEdi990`) + `EdiService`; `edi.test.ts`, `edi-service.test.ts` |
+| Advanced audit reporting (§8.6) | `packages/domain/audit-report.ts` + `AuditReportService`; `audit-report.test.ts`, `enterprise-platform.test.ts` |
+| Customer-managed keys (§32.1) | `packages/domain/encryption.ts` + `MockKms` + `KeyManagementService`; `encryption.test.ts`, `enterprise-platform.test.ts` |
+| Enterprise SLAs (§33.1) + multi-region DR (§33.4) | `packages/domain/sla.ts` + `SlaService`; `sla.test.ts`, `enterprise-platform.test.ts` |
+| No invented transactional facts (§26.7) | EDI envelope-integrity rejection + unknown-status non-mapping, deterministic role/permission resolution, CMK never storing key material; proven in unit + smoke tests |
+
+Run the whole flow: `pnpm test` (349 tests) and, against a running API,
+`pnpm smoke` (137 HTTP checks incl. the double-booking `409`, idempotent TMS webhook
 sync + reconciliation, shipment exception detect/resolve, PoD → `pod_received`, the
 driver-assignment safety gate, SMS opt-out block + money-adjacent hold, carrier offer
-accept-vs-escalate, the uncertain-portal appointment → human review, plus the Phase 4
+accept-vs-escalate, the uncertain-portal appointment → human review, the Phase 4
 fraud-case open→decide→409 flow, autonomously-built carrier + lane memory, shared
-match graph, lane-history rate recommendation, liquidity read, and carrier-falloff
-re-cover).
+match graph, lane-history rate recommendation, liquidity read, carrier-falloff
+re-cover, plus the Phase 5 JIT SSO + SCIM lifecycle with tenant isolation,
+privilege-escalation-guarded custom roles, EDI 204→load / 214→dispatched / 990 build,
+`audit:report`-gated compliance report, customer-managed-key round-trip surviving
+rotation, and SLA compliant-vs-breach + `not_ready` DR readiness).
 
-## Next: Phase 5 — enterprise platform
+## Deferred surfaces (all phases)
 
-The enterprise platform (SSO/SCIM, EDI, advanced RBAC, RingCentral + Microsoft 365
-connectors, multi-region DR, enterprise SLAs). Plus the deferred UI/infrastructure
-surfaces from Phases 1–4: the `apps/web` dashboards/timeline/inbox + mobile-first
-carrier portal + marketplace/fraud-case UI, live telephony `voice-service` and
-SMS/WhatsApp providers, real IMAP/OAuth mail + object storage, live identity/insurance/
-authority verification feeds, Playwright browser-automation workers + credential vault,
-and durable execution against a Temporal cluster.
+The remaining work is UI and live infrastructure this environment can't host: the
+`apps/web` dashboards/timeline/inbox + mobile-first carrier portal +
+marketplace/fraud-case UI, live telephony `voice-service` and SMS/WhatsApp providers,
+real IMAP/OAuth mail + object storage, live identity/insurance/authority verification
+feeds, Playwright browser-automation workers + credential vault, live WorkOS/Auth0
+SSO+SCIM, RingCentral + Microsoft 365 connectors, real cloud KMS, Kafka/Redpanda +
+OpenSearch/warehouse, chaos/load testing at target scale, and durable execution
+against a running Temporal cluster.

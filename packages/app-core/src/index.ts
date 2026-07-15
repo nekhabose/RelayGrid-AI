@@ -33,4 +33,11 @@ export * from './fraud-service';
 export * from './relationship-service';
 export * from './marketplace-service';
 export * from './recovery-service';
+// Phase 5 — enterprise platform
+export * from './enterprise-identity-service';
+export * from './edi-service';
+export * from './audit-report-service';
+export * from './key-management-service';
+export * from './sla-service';
+export * from './mock-kms';
 export * from './application';

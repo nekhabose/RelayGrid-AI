@@ -16,19 +16,25 @@ import type {
   CarrierOffer,
   CarrierPreference,
   CarrierRelationship,
+  CustomRole,
   DocumentRecord,
   Driver,
   EmailMessage,
   ExceptionCase,
   FraudCase,
+  IdentityProviderConfig,
   Integration,
   IntegrationCall,
+  KmsProvider,
   LaneStats,
   Load,
+  ManagedUser,
   Message,
   Ping,
   ReviewRequest,
   Shipment,
+  SlaTarget,
+  TenantKeyRing,
   TrackingEvent,
   TruckAvailability,
 } from '@relaygrid/domain';
@@ -68,6 +74,12 @@ import { FraudService } from './fraud-service';
 import { RelationshipService } from './relationship-service';
 import { MarketplaceService } from './marketplace-service';
 import { RecoveryService } from './recovery-service';
+import { EnterpriseIdentityService } from './enterprise-identity-service';
+import { EdiService } from './edi-service';
+import { AuditReportService } from './audit-report-service';
+import { KeyManagementService } from './key-management-service';
+import { SlaService } from './sla-service';
+import { MockKms } from './mock-kms';
 import type { RequestContext } from '@relaygrid/contracts';
 import type { ServiceDeps } from './service-context';
 
@@ -103,6 +115,11 @@ export interface Application {
   relationshipService: RelationshipService;
   marketplaceService: MarketplaceService;
   recoveryService: RecoveryService;
+  enterpriseIdentityService: EnterpriseIdentityService;
+  ediService: EdiService;
+  auditReportService: AuditReportService;
+  keyManagementService: KeyManagementService;
+  slaService: SlaService;
   ports: {
     pings: Repository<Ping>;
     loads: MutableRepository<Load>;
@@ -127,6 +144,11 @@ export interface Application {
     fraudCases: MutableRepository<FraudCase>;
     relationships: MutableRepository<CarrierRelationship>;
     lanes: MutableRepository<LaneStats>;
+    idpConfigs: MutableRepository<IdentityProviderConfig>;
+    managedUsers: MutableRepository<ManagedUser>;
+    customRoles: MutableRepository<CustomRole>;
+    keyRings: MutableRepository<TenantKeyRing>;
+    slaTargets: MutableRepository<SlaTarget>;
     events: EventBus;
     workflows: WorkflowClient;
     audit: AuditSink;
@@ -164,6 +186,13 @@ export interface BuildOptions {
   fraudCases?: MutableRepository<FraudCase>;
   relationships?: MutableRepository<CarrierRelationship>;
   lanes?: MutableRepository<LaneStats>;
+  idpConfigs?: MutableRepository<IdentityProviderConfig>;
+  managedUsers?: MutableRepository<ManagedUser>;
+  customRoles?: MutableRepository<CustomRole>;
+  keyRings?: MutableRepository<TenantKeyRing>;
+  slaTargets?: MutableRepository<SlaTarget>;
+  /** KMS provider for customer-managed keys (defaults to the deterministic mock). */
+  kms?: KmsProvider;
   /** Auto-start shipment tracking when a booking is confirmed (default true). */
   autoStartTracking?: boolean;
   /** Build relationship/lane memory from marketplace events (default true). */
@@ -206,6 +235,12 @@ export function buildApplication(options: BuildOptions = {}): Application {
   const fraudCases = options.fraudCases ?? new InMemoryStore<FraudCase>();
   const relationshipsRepo = options.relationships ?? new InMemoryStore<CarrierRelationship>();
   const lanes = options.lanes ?? new InMemoryStore<LaneStats>();
+  const idpConfigs = options.idpConfigs ?? new InMemoryStore<IdentityProviderConfig>();
+  const managedUsers = options.managedUsers ?? new InMemoryStore<ManagedUser>();
+  const customRoles = options.customRoles ?? new InMemoryStore<CustomRole>();
+  const keyRings = options.keyRings ?? new InMemoryStore<TenantKeyRing>();
+  const slaTargets = options.slaTargets ?? new InMemoryStore<SlaTarget>();
+  const kms = options.kms ?? new MockKms();
 
   const base: ServiceDeps = { events, workflows, audit, idempotency, ids, clock, logger };
 
@@ -276,6 +311,18 @@ export function buildApplication(options: BuildOptions = {}): Application {
     matchingService,
     reviews: reviewService,
   });
+
+  // Phase 5 services — enterprise platform.
+  const enterpriseIdentityService = new EnterpriseIdentityService({
+    ...base,
+    idpConfigs,
+    managedUsers,
+    customRoles,
+  });
+  const ediService = new EdiService({ ...base, loadService, loads, trackingService });
+  const auditReportService = new AuditReportService(base);
+  const keyManagementService = new KeyManagementService({ ...base, keyRings, kms });
+  const slaService = new SlaService({ ...base, slaTargets });
 
   // Event-driven tracking handoff (spec §19.1 step 14): a confirmed booking starts
   // a shipment. Reconstructs a system context from the event envelope so tracking
@@ -402,6 +449,11 @@ export function buildApplication(options: BuildOptions = {}): Application {
     relationshipService,
     marketplaceService,
     recoveryService,
+    enterpriseIdentityService,
+    ediService,
+    auditReportService,
+    keyManagementService,
+    slaService,
     ports: {
       pings,
       loads,
@@ -426,6 +478,11 @@ export function buildApplication(options: BuildOptions = {}): Application {
       fraudCases,
       relationships: relationshipsRepo,
       lanes,
+      idpConfigs,
+      managedUsers,
+      customRoles,
+      keyRings,
+      slaTargets,
       events,
       workflows,
       audit,

@@ -23,6 +23,9 @@ TOKEN_ADMIN=$(mint '{"userId":"ad1","tenantId":"tenant-a","roles":["administrato
 # Compliance analysts hold fraud:review (Phase 4 fraud case decisions).
 TOKEN_COMPLIANCE=$(mint '{"userId":"ca1","tenantId":"tenant-a","roles":["compliance_analyst"]}')
 TOKEN_COMPLIANCE_B=$(mint '{"userId":"ca2","tenantId":"tenant-b","roles":["compliance_analyst"]}')
+# Org owners hold the full Phase 5 enterprise surface incl. keys:manage.
+TOKEN_OWNER=$(mint '{"userId":"o1","tenantId":"tenant-a","roles":["org_owner"]}')
+TOKEN_OWNER_B=$(mint '{"userId":"o2","tenantId":"tenant-b","roles":["org_owner"]}')
 
 check() { # name expected actual
   if [ "$2" = "$3" ]; then
@@ -423,6 +426,85 @@ check "falled-off load back to sourcing" "sourcing" "$(curl -s "$BASE/v1/loads/$
 # Dashboard now surfaces fraud cases (§23.5, §41.1).
 DASH4=$(curl -s "$BASE/v1/dashboard" -H "authorization: Bearer $TOKEN_A")
 check "dashboard exposes openFraudCases" "yes" "$(printf '%s' "$DASH4" | grep -q openFraudCases && echo yes || echo no)"
+
+# ---------------------------------------------------------------------------
+# Phase 5 — enterprise platform (SSO/SCIM §8, EDI §25, audit reporting §8.6,
+# customer-managed keys §32.1, enterprise SLA/DR §33).
+# ---------------------------------------------------------------------------
+echo "Phase 5 enterprise identity, SSO & SCIM (§8)"
+
+# IdP config is gated by identity:manage (admins/owners hold it, dispatchers do not).
+check "dispatcher cannot configure IdP -> 403" "403" "$(status PUT /v1/enterprise/identity/idp "$TOKEN_A" '{"protocol":"saml","issuer":"https://idp.acme.com"}')"
+IDP_BODY='{"protocol":"saml","issuer":"https://idp.acme.com","enforcedDomains":["acme.com"],"attributeMappings":[{"attribute":"groups","equals":"dispatch","role":"dispatcher"}]}'
+check "admin configures IdP -> 200"    "200" "$(status PUT /v1/enterprise/identity/idp "$TOKEN_ADMIN" "$IDP_BODY")"
+# JIT provisioning maps the assertion group to the dispatcher role.
+JIT=$(jpost /v1/enterprise/identity/idp/jit "$TOKEN_ADMIN" '{"externalId":"ext-jit-1","email":"jo@acme.com","attributes":{"groups":["dispatch"]}}')
+check "JIT provisions with mapped role" "yes" "$(printf '%s' "$JIT" | grep -q '"jit_sso"' && echo yes || echo no)"
+
+# SCIM 2.0 user lifecycle, gated by scim:provision.
+SCIM=$(jpost /v1/scim/v2/Users "$TOKEN_ADMIN" '{"externalId":"scim-1","email":"pat@acme.com","roles":["read_only"]}')
+check "SCIM provisions a user"          "yes" "$(printf '%s' "$SCIM" | grep -q '"scim-1"' && echo yes || echo no)"
+# Re-provision is idempotent per externalId (replace, not duplicate).
+jpost /v1/scim/v2/Users "$TOKEN_ADMIN" '{"externalId":"scim-1","email":"pat@acme.com","roles":["dispatcher"]}' >/dev/null
+check "SCIM list users -> 200"          "200" "$(status GET /v1/scim/v2/Users "$TOKEN_ADMIN")"
+check "SCIM deactivate -> 200"          "200" "$(status POST /v1/scim/v2/Users/scim-1/deactivation "$TOKEN_ADMIN")"
+check "SCIM re-deactivate conflicts -> 409" "409" "$(status POST /v1/scim/v2/Users/scim-1/deactivation "$TOKEN_ADMIN")"
+check "SCIM users tenant-isolated"      "[]" "$(curl -s "$BASE/v1/scim/v2/Users" -H "authorization: Bearer $TOKEN_OWNER_B")"
+
+# Advanced RBAC: a bounded custom role; privilege escalation is rejected.
+ROLE=$(jpost /v1/enterprise/identity/roles "$TOKEN_OWNER" '{"name":"Lane Auditor","permissions":["loads:read","audit:report"],"derivedFrom":["compliance_analyst"]}')
+check "custom role defined"             "yes" "$(printf '%s' "$ROLE" | grep -q '"Lane Auditor"' && echo yes || echo no)"
+check "privilege escalation rejected -> 400" "400" "$(status POST /v1/enterprise/identity/roles "$TOKEN_OWNER" '{"name":"Sneaky","permissions":["keys:manage"],"derivedFrom":["read_only"]}')"
+
+echo "Phase 5 EDI (§25)"
+# EDI ingestion is gated by edi:process (admins have it, dispatchers do not).
+TENDER=$(node scripts/edi-fixture.mjs 204 700 REF-EDI-SMOKE)
+check "dispatcher cannot ingest EDI -> 403" "403" "$(status POST /v1/edi/tenders "$TOKEN_A" "$TENDER")"
+ING=$(jpost /v1/edi/tenders "$TOKEN_ADMIN" "$TENDER")
+check "204 tender creates an EDI load"  "yes" "$(printf '%s' "$ING" | grep -q '"reference":"REF-EDI-SMOKE"' && echo yes || echo no)"
+check "204 load source is edi"          "edi" "$(EDI_LOAD_ID=$(printf '%s' "$ING" | sed -n 's/.*"loadId":"\([^"]*\)".*/\1/p'); curl -s "$BASE/v1/loads/$EDI_LOAD_ID" -H "authorization: Bearer $TOKEN_ADMIN" | sed -n 's/.*"source":"\([^"]*\)".*/\1/p')"
+# Redelivery of the same interchange replays (idempotent, no duplicate load).
+REDELIVER=$(jpost /v1/edi/tenders "$TOKEN_ADMIN" "$TENDER")
+check "204 redelivery is idempotent"    "true" "$(printf '%s' "$REDELIVER" | sed -n 's/.*"replayed":\([a-z]*\).*/\1/p')"
+# 214 status message translates the carrier status code deterministically.
+STATUS=$(node scripts/edi-fixture.mjs 214 701 REF-EDI-SMOKE CD)
+ING214=$(jpost /v1/edi/statuses "$TOKEN_ADMIN" "$STATUS")
+check "214 maps status to dispatched"   "yes" "$(printf '%s' "$ING214" | grep -q '"mappedStatus":"dispatched"' && echo yes || echo no)"
+# 990 response builds a parseable interchange.
+RESP990=$(jpost /v1/edi/responses "$TOKEN_ADMIN" '{"senderId":"RELAYGRID","receiverId":"SHIPPER","scac":"SCAC1","shipmentId":"SHIPX","accept":true,"controlNumber":"42"}')
+check "990 response built"              "yes" "$(printf '%s' "$RESP990" | grep -q 'ST' && echo yes || echo no)"
+
+echo "Phase 5 advanced audit reporting (§8.6)"
+check "dispatcher cannot pull audit report -> 403" "403" "$(status GET /v1/enterprise/audit/report "$TOKEN_A")"
+AUDIT_REP=$(curl -s "$BASE/v1/enterprise/audit/report" -H "authorization: Bearer $TOKEN_COMPLIANCE")
+check "compliance report exposes totals" "yes" "$(printf '%s' "$AUDIT_REP" | grep -q '"denialRate"' && echo yes || echo no)"
+check "audit anomalies -> 200"          "200" "$(status GET /v1/enterprise/audit/anomalies "$TOKEN_COMPLIANCE")"
+
+echo "Phase 5 customer-managed keys (§32.1)"
+# keys:manage is held by org owners only (admins do NOT hold it).
+check "admin cannot manage keys -> 403" "403" "$(status POST /v1/enterprise/keys "$TOKEN_ADMIN" '{"provider":"mock","kekRef":"arn:mock:kek/1"}')"
+check "owner configures key ring -> 200" "200" "$(status POST /v1/enterprise/keys "$TOKEN_OWNER" '{"provider":"mock","kekRef":"arn:mock:kek/1"}')"
+ENC=$(jpost /v1/enterprise/keys/encryption "$TOKEN_OWNER" '{"plaintext":"routing-number-0099"}')
+CIPHER=$(printf '%s' "$ENC" | sed -n 's/.*"ciphertext":"\([^"]*\)".*/\1/p')
+KEYVER=$(printf '%s' "$ENC" | sed -n 's/.*"keyVersion":\([0-9]*\).*/\1/p')
+check "encrypt returns v1 ciphertext"   "1" "$KEYVER"
+DEC=$(jpost /v1/enterprise/keys/decryption "$TOKEN_OWNER" "{\"ciphertext\":\"$CIPHER\",\"keyVersion\":$KEYVER}")
+check "decrypt round-trips the plaintext" "yes" "$(printf '%s' "$DEC" | grep -q 'routing-number-0099' && echo yes || echo no)"
+ROT=$(jpost /v1/enterprise/keys/rotation "$TOKEN_OWNER" '{}')
+check "rotation advances to v2"         "2" "$(printf '%s' "$ROT" | sed -n 's/.*"activeVersion":\([0-9]*\).*/\1/p')"
+# Ciphertext written under the retired v1 still decrypts after rotation.
+DEC_OLD=$(jpost /v1/enterprise/keys/decryption "$TOKEN_OWNER" "{\"ciphertext\":\"$CIPHER\",\"keyVersion\":1}")
+check "old-version ciphertext still decrypts" "yes" "$(printf '%s' "$DEC_OLD" | grep -q 'routing-number-0099' && echo yes || echo no)"
+
+echo "Phase 5 enterprise SLA & DR readiness (§33)"
+check "dispatcher lacks sla:read -> 403" "403" "$(status PUT /v1/enterprise/sla "$TOKEN_A" '{"tier":"enterprise","uptimeObjective":0.999,"latencyP95Ms":500,"supportResponseMins":30}')"
+check "manager defines SLA -> 200"      "200" "$(status PUT /v1/enterprise/sla "$TOKEN_MGR" '{"tier":"enterprise","uptimeObjective":0.999,"latencyP95Ms":500,"supportResponseMins":30}')"
+SLA_OK=$(jpost /v1/enterprise/sla/evaluation "$TOKEN_MGR" '{"windowStart":"2026-07-01T00:00:00.000Z","windowEnd":"2026-08-01T00:00:00.000Z","uptimeObserved":0.9995,"latencyP95Ms":400,"supportResponseMins":15}')
+check "SLA within objectives is compliant" "yes" "$(printf '%s' "$SLA_OK" | grep -q '"compliant":true' && echo yes || echo no)"
+SLA_BAD=$(jpost /v1/enterprise/sla/evaluation "$TOKEN_MGR" '{"windowStart":"2026-07-01T00:00:00.000Z","windowEnd":"2026-08-01T00:00:00.000Z","uptimeObserved":0.98,"latencyP95Ms":900,"supportResponseMins":15}')
+check "SLA breach is flagged"           "yes" "$(printf '%s' "$SLA_BAD" | grep -q '"compliant":false' && echo yes || echo no)"
+DR=$(jpost /v1/enterprise/sla/dr-readiness "$TOKEN_MGR" '{"target":{"rpoMinutes":5,"rtoMinutes":60,"minHealthyRegions":2},"observation":{"replicationLagMinutes":15,"measuredRtoMinutes":40,"healthyRegions":["us-east-1"],"lastDrillAgeDays":5}}')
+check "DR readiness classifies not_ready" "yes" "$(printf '%s' "$DR" | grep -q '"level":"not_ready"' && echo yes || echo no)"
 
 echo "-------------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"

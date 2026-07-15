@@ -70,6 +70,19 @@ export const EVENT_TYPES = [
   'rate.recommended',
   'recovery.started',
   'recovery.rematched',
+  // Phase 5 events — enterprise platform
+  'identity.idp_configured',
+  'identity.user_provisioned',
+  'identity.user_deactivated',
+  'identity.role_defined',
+  'edi.received',
+  'edi.translated',
+  'edi.acknowledged',
+  'audit.report_generated',
+  'encryption.keyring_configured',
+  'encryption.key_rotated',
+  'sla.evaluated',
+  'dr.assessed',
   // Phase 0 reference-flow event
   'ping.created',
 ] as const;
