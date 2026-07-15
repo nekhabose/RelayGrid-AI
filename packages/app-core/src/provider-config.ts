@@ -1,5 +1,6 @@
 import type { Logger } from '@relaygrid/contracts';
 import { createModelGateway, type AiProviderKind } from '@relaygrid/ai-gateway';
+import { Metrics } from '@relaygrid/observability';
 import {
   ClamAvScanner,
   FmcsaComplianceProvider,
@@ -42,7 +43,16 @@ export function buildProvidersFromEnv(env: NodeJS.ProcessEnv, logger: Logger): P
       openaiApiKey: env.OPENAI_API_KEY || undefined,
       openaiModel: env.OPENAI_MODEL || undefined,
     },
-    { logger },
+    {
+      logger,
+      // Phase G4: every model call feeds the metrics registry (§35.2 cost, §36.4).
+      onUsage: (u) => {
+        Metrics.modelCalls().inc({ provider: u.provider, model: u.model });
+        Metrics.modelTokens().inc({ model: u.model, kind: 'input' }, u.inputTokens);
+        Metrics.modelTokens().inc({ model: u.model, kind: 'output' }, u.outputTokens);
+        Metrics.modelCostMicros().inc({ model: u.model }, Math.round(u.costUsd * 1_000_000));
+      },
+    },
   );
   logger.info('AI gateway wired', { provider: aiProvider });
 

@@ -68,6 +68,7 @@ export const PERMISSIONS = [
   'keys:manage', // customer-managed encryption keys (§32.1)
   'sla:read', // enterprise SLA + DR readiness reporting (§33.1, §33.4)
   'edi:process', // EDI interchange ingestion (§25)
+  'compliance:erase', // data-retention / right-to-erasure (Phase G4, §32)
   // Phase 0 reference-flow permissions
   'ping:create',
   'ping:read',

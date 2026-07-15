@@ -6,6 +6,7 @@ export * from './pg-repository';
 export * from './pg-booking-store';
 export * from './pg-repositories';
 export * from './pg-idempotency-store';
+export * from './pg-audit-sink';
 export * from './pg-outbox';
 export * from './outbox-event-bus';
 export * from './outbox-relay';

@@ -533,6 +533,36 @@ check "SLA breach is flagged"           "yes" "$(printf '%s' "$SLA_BAD" | grep -
 DR=$(jpost /v1/enterprise/sla/dr-readiness "$TOKEN_MGR" '{"target":{"rpoMinutes":5,"rtoMinutes":60,"minHealthyRegions":2},"observation":{"replicationLagMinutes":15,"measuredRtoMinutes":40,"healthyRegions":["us-east-1"],"lastDrillAgeDays":5}}')
 check "DR readiness classifies not_ready" "yes" "$(printf '%s' "$DR" | grep -q '"level":"not_ready"' && echo yes || echo no)"
 
+echo "Phase G4 observability, resilience & compliance (§35/§33.4/§32)"
+# --- Observability: Prometheus /metrics + real readiness aggregation ---
+check "/metrics is public and served"   "200" "$(status GET /metrics "")"
+# grep -c (not -q) so the whole body is read — a large /metrics payload would give
+# grep -q an early exit, SIGPIPE curl, and trip `set -o pipefail`.
+RED_COUNT=$(curl -s "$BASE/metrics" | grep -c 'relaygrid_http_requests_total' || true)
+check "/metrics exposes RED signals"    "yes" "$([ "${RED_COUNT:-0}" -gt 0 ] && echo yes || echo no)"
+READY=$(curl -s "$BASE/health/ready")
+check "/health/ready aggregates checks" "yes" "$(printf '%s' "$READY" | grep -q '"checks"' && echo yes || echo no)"
+
+# --- DR made real: record a measured drill, then posture reflects it ---
+GOOD_DRILL='{"replicationLagMinutes":2,"measuredRtoMinutes":12,"healthyRegions":["us-east-1","us-west-2"]}'
+check "dispatcher lacks sla:read for DR drill -> 403" "403" "$(status POST /v1/enterprise/sla/dr-drill "$TOKEN_A" "$GOOD_DRILL")"
+check "owner records a measured DR drill -> 201"      "201" "$(status POST /v1/enterprise/sla/dr-drill "$TOKEN_OWNER" "$GOOD_DRILL")"
+POSTURE=$(jpost /v1/enterprise/sla/dr-posture "$TOKEN_OWNER" '{"target":{"rpoMinutes":5,"rtoMinutes":30,"minHealthyRegions":2}}')
+check "DR posture is READY after a healthy drill" "yes" "$(printf '%s' "$POSTURE" | grep -q '"level":"ready"' && echo yes || echo no)"
+
+# --- AI production telemetry ---
+check "dispatcher lacks sla:read for AI telemetry -> 403" "403" "$(status GET /v1/enterprise/ai/telemetry "$TOKEN_A")"
+AITEL=$(curl -s -H "authorization: Bearer $TOKEN_OWNER" "$BASE/v1/enterprise/ai/telemetry")
+check "AI telemetry reports the wired gateway" "yes" "$(printf '%s' "$AITEL" | grep -q '"wired":true' && echo yes || echo no)"
+
+# --- Immutable audit trail is queryable via the compliance report ---
+check "owner pulls a compliance report -> 200" "200" "$(status GET '/v1/enterprise/audit/report' "$TOKEN_OWNER")"
+
+# --- Data retention / right-to-erasure ---
+check "retention policy is readable -> 200"    "200" "$(status GET /v1/enterprise/compliance/retention-policy "$TOKEN_OWNER")"
+check "dispatcher lacks compliance:erase -> 403" "403" "$(status POST /v1/enterprise/compliance/erasure "$TOKEN_A" '{"subjectType":"driver","subjectId":"nope"}')"
+check "erasure of a missing driver -> 404"     "404" "$(status POST /v1/enterprise/compliance/erasure "$TOKEN_OWNER" '{"subjectType":"driver","subjectId":"00000000-0000-0000-0000-000000000000"}')"
+
 echo "-------------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

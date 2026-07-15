@@ -1,5 +1,5 @@
 import type { Logger } from '@relaygrid/contracts';
-import { ModelGateway } from './gateway';
+import { ModelGateway, type UsageEvent } from './gateway';
 import { AnthropicModelProvider, OpenAiModelProvider } from './http-provider';
 import { MockModelProvider } from './mock-provider';
 import { PromptRegistry, type PromptVersion } from './prompt-registry';
@@ -90,7 +90,7 @@ function openai(config: AiGatewayConfig): OpenAiModelProvider {
  */
 export function createModelGateway(
   config: AiGatewayConfig,
-  options: { registry?: PromptRegistry; logger?: Logger } = {},
+  options: { registry?: PromptRegistry; logger?: Logger; onUsage?: (event: UsageEvent) => void } = {},
 ): ModelGateway {
   const registry = options.registry ?? defaultPromptRegistry();
 
@@ -111,5 +111,5 @@ export function createModelGateway(
       break;
   }
 
-  return new ModelGateway({ primary, fallbacks, registry, logger: options.logger });
+  return new ModelGateway({ primary, fallbacks, registry, logger: options.logger, onUsage: options.onUsage });
 }

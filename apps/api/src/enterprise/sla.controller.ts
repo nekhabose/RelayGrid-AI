@@ -22,12 +22,14 @@ const MeasurementBody = z.object({
   supportResponseMins: z.number().nonnegative(),
 });
 
+const DrTargetSchema = z.object({
+  rpoMinutes: z.number().nonnegative(),
+  rtoMinutes: z.number().nonnegative(),
+  minHealthyRegions: z.number().int().nonnegative(),
+});
+
 const DrBody = z.object({
-  target: z.object({
-    rpoMinutes: z.number().nonnegative(),
-    rtoMinutes: z.number().nonnegative(),
-    minHealthyRegions: z.number().int().nonnegative(),
-  }),
+  target: DrTargetSchema,
   observation: z.object({
     replicationLagMinutes: z.number().nonnegative(),
     measuredRtoMinutes: z.number().nonnegative(),
@@ -35,6 +37,15 @@ const DrBody = z.object({
     lastDrillAgeDays: z.number().nonnegative(),
   }),
 });
+
+const DrDrillBody = z.object({
+  replicationLagMinutes: z.number().nonnegative(),
+  measuredRtoMinutes: z.number().nonnegative(),
+  healthyRegions: z.array(z.string()).optional(),
+  notes: z.string().optional(),
+});
+
+const DrPostureBody = z.object({ target: DrTargetSchema });
 
 /**
  * Enterprise SLA & DR readiness surface (plan Phase 5, spec §33.1/§33.4). Define
@@ -70,5 +81,26 @@ export class SlaController {
   @RequirePermission('sla:read')
   async drReadiness(@Req() req: AuthedRequest, @Body() body: unknown) {
     return this.app.slaService.drReadiness(req.ctx!, parse(DrBody, body));
+  }
+
+  /** Record a measured game-day DR drill (Phase G4, spec §33.4). */
+  @Post('dr-drill')
+  @RequirePermission('sla:read')
+  async recordDrill(@Req() req: AuthedRequest, @Body() body: unknown) {
+    return this.app.drService.recordDrill(req.ctx!, parse(DrDrillBody, body));
+  }
+
+  @Get('dr-drills')
+  @RequirePermission('sla:read')
+  async listDrills(@Req() req: AuthedRequest) {
+    return this.app.drService.listDrills(req.ctx!);
+  }
+
+  /** Assess DR readiness from the latest measured drill (Phase G4, spec §33.4). */
+  @Post('dr-posture')
+  @HttpCode(200)
+  @RequirePermission('sla:read')
+  async posture(@Req() req: AuthedRequest, @Body() body: unknown) {
+    return this.app.drService.posture(req.ctx!, parse(DrPostureBody, body).target);
   }
 }

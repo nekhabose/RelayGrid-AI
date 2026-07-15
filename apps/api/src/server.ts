@@ -13,8 +13,8 @@ import { corsOptions, rateLimiter, securityHeaders } from './common/security';
  * ships.
  */
 export async function createNestApp(config: ApiConfig): Promise<NestExpressApplication> {
-  const app = await composeApplication(config);
-  const nest = await NestFactory.create<NestExpressApplication>(AppModule.forRoot(app, config), {
+  const { app, health } = await composeApplication(config);
+  const nest = await NestFactory.create<NestExpressApplication>(AppModule.forRoot(app, config, health), {
     logger: false,
   });
   if (config.edge.trustProxy) nest.set('trust proxy', true);

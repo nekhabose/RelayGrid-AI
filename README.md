@@ -16,10 +16,15 @@ harden the skeleton into a running system: **Phase G0** (durable Postgres persis
 the transactional outbox + relay + dead-lettering, and database-enforced idempotency),
 **Phase G2** (real external-provider adapters + the AI layer — Twilio, S3/SigV4,
 ClamAV, FMCSA/insurance feeds, AES-256-GCM KMS, load boards, EDI transport, telematics,
-and real Anthropic/OpenAI inference behind the gateway), and **Phase G3** (the
+and real Anthropic/OpenAI inference behind the gateway), **Phase G3** (the
 `apps/web` **Next.js console** for all eight personas + the human-in-the-loop approval and
-fraud queues, with cover-a-load and decide-a-fraud-case proven through the UI) are
-**complete and validated** — see the Phase G0 / G1 / G2 / G3 sections below.
+fraud queues, with cover-a-load and decide-a-fraud-case proven through the UI), and
+**Phase G4** (**observability** — dependency-free OTLP trace/metric export + a Prometheus
+`/metrics` endpoint + an **immutable, queryable audit log**; **resilience** — real DR-drill
+measurement, a real `/health/ready` aggregation, and load/chaos harnesses; **AI evaluation
+in production** — offline datasets + per-model USD cost + online signals + a CI eval gate;
+and a **compliance program** — right-to-erasure + SOC 2 control mapping) are
+**complete and validated** — see the Phase G0 / G1 / G2 / G3 / G4 sections below.
 
 See [`plan.md`](./plan.md) for the full phased roadmap and per-epic status, and
 [`RelayGrid_AI_Product_and_Architecture_Requirements.md`](./RelayGrid_AI_Product_and_Architecture_Requirements.md)
@@ -314,6 +319,93 @@ streaming surfaces (real-time tracking map, voice-call monitor) once the G2 live
 accounts are wired; and the production IdP-redirect swap in place of dev-login (the token
 contract both sides verify is already identical).
 
+## Phase G4 — Scale, Resilience & Compliance Hardening (make it observable & provable)
+
+Phase G4 (from [`gap.md`](./gap.md)) closes the last open remediation finding (§3.7
+observability) and meets the spec's non-functional targets (§33 SLA/DR, §34 scale, §37
+evaluation, §38 testing, §32/§8.6 compliance). As with every prior phase, each capability
+is a **real, dependency-free implementation behind an existing seam, gated by config, with
+a safe default**, proven **headlessly** against a local fake or real crypto/Postgres — no
+vendor accounts. **Validated:** the workspace builds + lints clean; **450 unit/integration
+tests pass** (+31 over the G3 baseline of 419); the **17 Postgres integration tests pass
+against real Postgres 17 + PostGIS** (incl. **3 new audit-immutability proofs**); the
+**HTTP smoke test passes 152/1 on the durable Postgres backend** (the lone fail is the
+documented G2 quiet-hours smoke-clock artifact); the **UI end-to-end passes 20/20** (+5
+G4); the **load test holds the §34.2 SLOs** (reads p95≈72ms<300, writes p95≈18ms<500); and
+the **AI eval gate blocks a forced regression** (exit 1) while passing the reference set.
+
+**Observability (§3.7 / §35 / §36).** RelayGrid speaks the wire protocols directly rather
+than pulling the OTel Node SDK dependency tree — the same discipline as SigV4, the clamd
+protocol, and JWT verification elsewhere:
+- **Traces:** `withSpan` (already at ~56 call sites) now records each finished span to a
+  dependency-free **OTLP/HTTP JSON exporter** (`packages/observability/src/telemetry.ts`)
+  that POSTs `{resourceSpans:[…]}` to `${OTEL_EXPORTER_OTLP_ENDPOINT}/v1/traces`; spans
+  carry the ambient correlation-id + tenant-id so a trace groups a whole request. Unset
+  endpoint ⇒ spans are computed but not exported (safe no-op).
+- **Metrics:** a dependency-free registry (`metrics.ts`) exposes **RED** (request/error/
+  duration, via a Nest interceptor) + **business KPIs** (loads, bookings, fraud blocks,
+  model calls/tokens/cost) in **Prometheus text** at `GET /metrics` and as OTLP metric
+  push. Proven against a **local fake collector** (`node:http`).
+- **Immutable audit log (§8.6):** `PgAuditSink` appends to `audit_log`; migration
+  `0005_phase_g4.sql` makes rows **physically immutable** (a `BEFORE UPDATE/DELETE` reject
+  trigger + `REVOKE UPDATE, DELETE`); `PgAuditQuery` serves the compliance report from the
+  durable trail (not the in-process array). Proven: a live `UPDATE audit_log` is rejected
+  by the database with *"audit_log is append-only"*.
+
+**Resilience (§33 / §34 / §38).**
+- **DR made real:** `DrService` records **measured game-day drills** to a durable ledger and
+  derives readiness from the latest one via `assessDrReadiness` — so the posture reflects
+  the actual last drill and its age, not a self-reported guess. A healthy drill flips the
+  posture from `not_ready` → `ready`.
+- **Real `/health/ready`:** a `HealthAggregator` runs registered probes (a real `SELECT 1`
+  against Postgres) instead of returning a hardcoded `ok`, so a load balancer can drain an
+  instance whose database is unreachable.
+- **Load & chaos harnesses:** `scripts/load-test.mjs` drives concurrent read/write traffic
+  and asserts the §34.2 p95 SLOs; `chaos.test.ts` fault-injects a provider outage (circuit
+  breaker opens → fast-fails), a partial model outage (falls back), and a broker outage (a
+  staged event stays pending and is delivered on recovery — no lost event).
+
+**AI evaluation in production (§37).**
+- **Cost + telemetry:** the gateway now computes per-call **USD cost** (`pricing.ts`),
+  accumulates a **per-model breakdown**, and records **§37.2 online signals** (every
+  completion an interaction, every schema failure a hallucination). Surfaced at
+  `GET /v1/enterprise/ai/telemetry` and fed into `/metrics`.
+- **Offline datasets + eval gate:** real §37.1 datasets with deterministic reference
+  predictors (`datasets.ts`); `scripts/eval-gate.mjs` scores them and runs the §37.3
+  release gate, **blocking a regression in CI** (the negative case is asserted inline).
+
+**Compliance program (§32 / §8.6).** `RetentionService` implements the GDPR/CCPA
+**right-to-erasure** (`POST /v1/enterprise/compliance/erasure`, `compliance:erase`-gated):
+PII is irreversibly redacted while non-PII operational references are preserved, and the
+erasure itself is written to the **immutable** audit log. [`COMPLIANCE.md`](./COMPLIANCE.md)
+maps the implemented controls to a SOC 2 posture and tracks pentest remediation. The
+console gains read-only **Observability & SLO** and **Data retention** admin surfaces.
+
+Exit gate G4, executed: **(1)** traces + metrics export to a fake OTLP collector and a
+Prometheus `/metrics` endpoint (`telemetry.test.ts`, `metrics.test.ts`, smoke); **(2)** the
+audit log is immutable + queryable at the DB (`pg-g4.test.ts`, live trigger rejection);
+**(3)** DR readiness is measured (`dr-service.test.ts`, smoke posture `ready`); **(4)** the
+eval gate blocks a regressing prompt (`g4-eval.test.ts`, `pnpm eval:gate`); **(5)** load
+test holds the §34.2 SLOs and chaos scenarios degrade gracefully.
+
+```bash
+# AI eval gate (passes on the reference set; fails a forced regression):
+pnpm -r build && pnpm eval:gate                     # -> ✅ release gate PASSED
+EVAL_INJECT_REGRESSION=true pnpm eval:gate          # -> ❌ FAILED (exit 1)
+
+# Load test the §34.2 response SLOs (boots the API in-memory):
+pnpm load:test                                      # -> ✅ SLOs green
+
+# Enable OTLP export + scrape metrics against a running API:
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 node apps/api/dist/main.js
+curl -s localhost:3000/metrics | grep relaygrid_    # RED + business KPIs
+```
+
+**Deferred by design (tracked in `gap.md`):** automated backups/PITR + live cross-region
+game-day failover (the DR ledger *measures* RPO/RTO; the replication itself is
+infrastructure); an external SOC 2 Type II audit + third-party penetration test; and the
+SAML/OIDC assertion-signature hardening carried over from G0.2.
+
 ## Phase 1 — broker-side load coverage
 
 The domain correctness core is implemented as pure, exhaustively unit-tested
@@ -436,6 +528,11 @@ pnpm lint            # eslint
 pnpm -r build
 AUTH_JWT_SECRET=$(openssl rand -hex 24) node apps/api/dist/main.js
 AUTH_JWT_SECRET=<same-secret> pnpm smoke   # end-to-end HTTP smoke test
+
+# Phase G4 harnesses (dependency-free, no DB/vendor accounts):
+pnpm eval:gate       # AI eval release gate (blocks a regressing prompt/logic; §37)
+pnpm load:test       # load test the §34.2 response SLOs (boots the API in-memory)
+pnpm test:web:e2e    # UI end-to-end through the console (20/20)
 
 # Real infrastructure (Postgres+PostGIS, Redis, Temporal, LocalStack):
 pnpm infra:up

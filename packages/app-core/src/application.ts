@@ -1,4 +1,5 @@
 import type {
+  AuditQuery,
   AuditSink,
   Clock,
   EventBus,
@@ -55,6 +56,7 @@ import type {
 } from '@relaygrid/providers';
 import {
   LoggingAuditSink,
+  Metrics,
   SystemClock,
   UuidGenerator,
   createLogger,
@@ -90,9 +92,12 @@ import { MarketplaceService } from './marketplace-service';
 import { RecoveryService } from './recovery-service';
 import { EnterpriseIdentityService } from './enterprise-identity-service';
 import { EdiService } from './edi-service';
-import { AuditReportService } from './audit-report-service';
+import { AuditReportService, SinkAuditQuery } from './audit-report-service';
 import { KeyManagementService } from './key-management-service';
 import { SlaService } from './sla-service';
+import { DrService, type DrDrill } from './dr-service';
+import { AiTelemetryService } from './ai-telemetry-service';
+import { RetentionService } from './retention-service';
 import { LoadBoardService } from './load-board-service';
 import { MockKms } from './mock-kms';
 import type { RequestContext } from '@relaygrid/contracts';
@@ -135,6 +140,9 @@ export interface Application {
   auditReportService: AuditReportService;
   keyManagementService: KeyManagementService;
   slaService: SlaService;
+  drService: DrService;
+  aiTelemetryService: AiTelemetryService;
+  retentionService: RetentionService;
   /** Present only when a load-board provider is wired (Workstream G2.8). */
   loadBoardService?: LoadBoardService;
   ports: {
@@ -166,6 +174,7 @@ export interface Application {
     customRoles: MutableRepository<CustomRole>;
     keyRings: MutableRepository<TenantKeyRing>;
     slaTargets: MutableRepository<SlaTarget>;
+    drDrills: MutableRepository<DrDrill>;
     events: EventBus;
     workflows: WorkflowClient;
     audit: AuditSink;
@@ -208,6 +217,12 @@ export interface BuildOptions {
   customRoles?: MutableRepository<CustomRole>;
   keyRings?: MutableRepository<TenantKeyRing>;
   slaTargets?: MutableRepository<SlaTarget>;
+  /** DR drill ledger (Phase G4). Durable in Postgres; in-memory otherwise. */
+  drDrills?: MutableRepository<DrDrill>;
+  /** Region this instance serves, used to label DR drills (Phase G4). */
+  region?: string;
+  /** Data-retention window in days (Phase G4). Defaults to ~7 years. */
+  dataRetentionDays?: number;
   /** KMS provider for customer-managed keys (defaults to the deterministic mock). */
   kms?: KmsProvider;
   /**
@@ -238,6 +253,9 @@ export interface BuildOptions {
   events?: EventBus;
   workflows?: WorkflowClient;
   audit?: AuditSink;
+  /** Durable read side of the audit log (Phase G4). Defaults to a bridge over the
+   *  in-memory sink; the Postgres backend injects `PgAuditQuery`. */
+  auditQuery?: AuditQuery;
   idempotency?: IdempotencyStore;
 }
 
@@ -248,6 +266,7 @@ export function buildApplication(options: BuildOptions = {}): Application {
   const events = options.events ?? new InMemoryEventBus(logger);
   const workflows = options.workflows ?? new InMemoryWorkflowClient(logger);
   const audit = options.audit ?? new LoggingAuditSink(logger);
+  const auditQuery = options.auditQuery ?? new SinkAuditQuery(audit);
   const idempotency = options.idempotency ?? new InMemoryIdempotencyStore();
 
   const pings = options.pings ?? new InMemoryRepository<Ping>();
@@ -278,6 +297,7 @@ export function buildApplication(options: BuildOptions = {}): Application {
   const customRoles = options.customRoles ?? new InMemoryStore<CustomRole>();
   const keyRings = options.keyRings ?? new InMemoryStore<TenantKeyRing>();
   const slaTargets = options.slaTargets ?? new InMemoryStore<SlaTarget>();
+  const drDrills = options.drDrills ?? new InMemoryStore<DrDrill>();
   const kms = options.kms ?? new MockKms();
 
   const base: ServiceDeps = { events, workflows, audit, idempotency, ids, clock, logger };
@@ -396,9 +416,28 @@ export function buildApplication(options: BuildOptions = {}): Application {
   const loadBoardService = options.loadBoard
     ? new LoadBoardService({ ...base, loadService, loadBoard: options.loadBoard })
     : undefined;
-  const auditReportService = new AuditReportService(base);
+  const auditReportService = new AuditReportService(base, auditQuery);
   const keyManagementService = new KeyManagementService({ ...base, keyRings, kms });
   const slaService = new SlaService({ ...base, slaTargets });
+  const drService = new DrService({ ...base, drDrills, region: options.region ?? 'primary' });
+  const aiTelemetryService = new AiTelemetryService(base, options.ai);
+  const retentionService = new RetentionService({
+    ...base,
+    drivers,
+    dataRetentionDays: options.dataRetentionDays ?? 2555,
+  });
+
+  // Phase G4: business-KPI metrics + online AI signals fed from domain events, so
+  // the /metrics registry and the §37.2 online evaluator reflect real activity.
+  events.subscribe('load.created', () => Metrics.loadsCreated().inc());
+  events.subscribe('risk.assessed', (event) => {
+    if ((event.payload as { action?: string }).action === 'block') Metrics.fraudBlocks().inc();
+  });
+  events.subscribe('booking.confirmed', () => {
+    Metrics.bookingsCreated().inc();
+    options.ai?.recordOnline({ bookingSuccesses: 1 });
+  });
+  events.subscribe('review.completed', () => options.ai?.recordOnline({ escalationOutcomes: 1 }));
 
   // Event-driven tracking handoff (spec §19.1 step 14): a confirmed booking starts
   // a shipment. Reconstructs a system context from the event envelope so tracking
@@ -530,6 +569,9 @@ export function buildApplication(options: BuildOptions = {}): Application {
     auditReportService,
     keyManagementService,
     slaService,
+    drService,
+    aiTelemetryService,
+    retentionService,
     loadBoardService,
     ports: {
       pings,
@@ -560,6 +602,7 @@ export function buildApplication(options: BuildOptions = {}): Application {
       customRoles,
       keyRings,
       slaTargets,
+      drDrills,
       events,
       workflows,
       audit,

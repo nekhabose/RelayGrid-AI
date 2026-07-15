@@ -276,6 +276,26 @@ async function main() {
   const fraudHtml = await (await web('/compliance/fraud')).text();
   check('fraud page SSR renders the queue', fraudHtml.includes('Fraud review queue'), '(fraud page render)');
 
+  // --- Phase G4: DR made real + observability surfaces through the console ---
+  const drill = await rg('/v1/enterprise/sla/dr-drill', {
+    body: { replicationLagMinutes: 2, measuredRtoMinutes: 12, healthyRegions: ['us-east-1', 'us-west-2'] },
+  });
+  check('DR drill recorded via BFF -> 201', drill.status === 201, `(status ${drill.status})`);
+  const posture = await rg('/v1/enterprise/sla/dr-posture', {
+    body: { target: { rpoMinutes: 5, rtoMinutes: 30, minHealthyRegions: 2 } },
+  });
+  check(
+    'DR posture READY after a measured drill',
+    posture.status === 200 && posture.data?.readiness?.level === 'ready',
+    `(level ${posture.data?.readiness?.level})`,
+  );
+  const aiTel = await rg('/v1/enterprise/ai/telemetry');
+  check('AI telemetry reports the wired gateway', aiTel.status === 200 && aiTel.data?.wired === true, `(status ${aiTel.status})`);
+  const obsHtml = await (await web('/admin/observability')).text();
+  check('observability page SSR renders', obsHtml.includes('Observability &amp; SLO') || obsHtml.includes('Observability'), '(obs page render)');
+  const retHtml = await (await web('/admin/retention')).text();
+  check('retention page SSR renders', retHtml.includes('Data retention'), '(retention page render)');
+
   console.log('-------------------------------------------');
   console.log(`PASS=${PASS} FAIL=${FAIL}`);
 }

@@ -1,13 +1,16 @@
 import { Module, type DynamicModule } from '@nestjs/common';
-import { APP_FILTER, APP_GUARD } from '@nestjs/core';
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import type { Application } from '@relaygrid/app-core';
-import { APP_TOKEN, AUTH_VERIFIER } from './app.tokens';
+import { APP_TOKEN, AUTH_VERIFIER, HEALTH_AGGREGATOR } from './app.tokens';
+import type { HealthAggregator } from './health/health-aggregator';
 import type { ApiConfig } from './config';
 import { AuthGuard } from './common/auth.guard';
 import { RbacGuard } from './common/rbac.guard';
 import { createTokenVerifier } from './common/request-context';
 import { DomainExceptionFilter } from './common/domain-exception.filter';
 import { HealthController } from './health/health.controller';
+import { MetricsController } from './observability/metrics.controller';
+import { MetricsInterceptor } from './observability/metrics.interceptor';
 import { PingController } from './ping/ping.controller';
 import { LoadsController } from './loads/loads.controller';
 import { CarriersController } from './carriers/carriers.controller';
@@ -35,15 +38,18 @@ import { EdiController } from './edi/edi.controller';
 import { AuditReportController } from './enterprise/audit-report.controller';
 import { KeysController } from './enterprise/keys.controller';
 import { SlaController } from './enterprise/sla.controller';
+import { AiTelemetryController } from './enterprise/ai-telemetry.controller';
+import { ComplianceController } from './enterprise/compliance.controller';
 
 @Module({})
 export class AppModule {
   /** Bind the composed Application + configured auth into the DI container. */
-  static forRoot(app: Application, config: ApiConfig): DynamicModule {
+  static forRoot(app: Application, config: ApiConfig, health: HealthAggregator): DynamicModule {
     return {
       module: AppModule,
       controllers: [
         HealthController,
+        MetricsController,
         PingController,
         LoadsController,
         CarriersController,
@@ -70,11 +76,14 @@ export class AppModule {
         AuditReportController,
         KeysController,
         SlaController,
+        AiTelemetryController,
+        ComplianceController,
         DashboardController,
       ],
       providers: [
         { provide: APP_TOKEN, useValue: app },
         { provide: AUTH_VERIFIER, useValue: createTokenVerifier(config.auth) },
+        { provide: HEALTH_AGGREGATOR, useValue: health },
         AuthGuard,
         RbacGuard,
         // Global guards: every route is authenticated (AuthGuard) and RBAC-checked
@@ -83,6 +92,10 @@ export class AppModule {
         { provide: APP_GUARD, useClass: AuthGuard },
         { provide: APP_GUARD, useClass: RbacGuard },
         { provide: APP_FILTER, useClass: DomainExceptionFilter },
+        // Phase G4: RED metrics for every request when metrics are enabled.
+        ...(config.observability.metricsEnabled
+          ? [{ provide: APP_INTERCEPTOR, useClass: MetricsInterceptor }]
+          : []),
       ],
     };
   }

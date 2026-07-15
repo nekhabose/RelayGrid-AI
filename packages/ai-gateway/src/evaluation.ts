@@ -131,6 +131,10 @@ export interface OnlineSignals {
   hallucinations: number;
   toolFailures: number;
   abandonments: number;
+  /** Positive carrier-satisfaction signals (spec §37.2). */
+  carrierSatisfaction: number;
+  /** Escalations that a human resolved successfully (spec §37.2). */
+  escalationOutcomes: number;
 }
 
 /** Rolling accumulator for the §37.2 online metrics. */
@@ -144,6 +148,8 @@ export class OnlineEvaluator {
     hallucinations: 0,
     toolFailures: 0,
     abandonments: 0,
+    carrierSatisfaction: 0,
+    escalationOutcomes: 0,
   };
 
   record(partial: Partial<OnlineSignals>): void {

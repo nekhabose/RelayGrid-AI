@@ -55,6 +55,23 @@ jobs:
       - name: Unit + integration tests (incl. Postgres persistence & RLS)
         run: pnpm test
 
+      - name: AI eval release gate (Phase G4 — blocks a regressing prompt/logic)
+        # Deterministic offline datasets scored against the reference predictors;
+        # exits non-zero if accuracy regresses below the §37.3 thresholds. The
+        # negative case (a forced regression must FAIL) is asserted inline.
+        run: |
+          pnpm eval:gate
+          if EVAL_INJECT_REGRESSION=true pnpm eval:gate; then
+            echo 'expected the injected regression to fail the gate'; exit 1
+          else
+            echo 'injected regression correctly blocked'
+          fi
+
+      - name: Load test (Phase G4 — §34.2 response SLOs green)
+        # Boots the API (in-memory) and drives concurrent read/write traffic,
+        # asserting reads < 300ms p95 and writes < 500ms p95.
+        run: pnpm load:test
+
       - name: Provision least-privilege app login role
         # RLS is only enforced against a NON-superuser role (migration 0003 makes
         # relaygrid_app; here we add a login member for the API to connect as).

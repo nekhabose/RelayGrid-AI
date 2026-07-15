@@ -1,5 +1,5 @@
 import { NativeConnection, Worker } from '@temporalio/worker';
-import { createLogger } from '@relaygrid/observability';
+import { createLogger, registerTelemetry } from '@relaygrid/observability';
 import {
   buildApplication,
   buildProvidersFromEnv,
@@ -13,6 +13,8 @@ import {
   createPool,
   OutboxEventBus,
   OutboxRelay,
+  PgAuditQuery,
+  PgAuditSink,
   PgIdempotencyStore,
   PgOutbox,
 } from '@relaygrid/db';
@@ -49,7 +51,12 @@ function composeWorkerApp(logger: ReturnType<typeof createLogger>): {
   if (!usePostgres) {
     logger.warn('workflow-worker using in-memory backend — activities are non-durable (dev only)');
     return {
-      app: buildApplication({ logger, workflows: new InMemoryWorkflowClient(logger), ...providers }),
+      app: buildApplication({
+        logger,
+        region: process.env.DR_REGION ?? 'primary',
+        workflows: new InMemoryWorkflowClient(logger),
+        ...providers,
+      }),
       relay: null,
     };
   }
@@ -58,11 +65,15 @@ function composeWorkerApp(logger: ReturnType<typeof createLogger>): {
   const ports: BuildOptions = buildPgRepositories(pool);
   const app = buildApplication({
     logger,
+    region: process.env.DR_REGION ?? 'primary',
     ...ports,
     ...providers,
     idempotency: new PgIdempotencyStore(pool),
     events: new OutboxEventBus(pool, logger),
     workflows: new InMemoryWorkflowClient(logger),
+    // Phase G4: activities append to the same immutable audit trail as the API.
+    audit: new PgAuditSink(pool),
+    auditQuery: new PgAuditQuery(pool),
   });
 
   // Outbox relay: a dedicated pool (member of relaygrid_relay) drains every
@@ -81,6 +92,20 @@ function composeWorkerApp(logger: ReturnType<typeof createLogger>): {
 
 async function run(): Promise<void> {
   const logger = createLogger({ base: { service: 'relaygrid-workflow-worker' } });
+
+  // Phase G4: OTLP telemetry export when a collector is configured (safe no-op otherwise).
+  if (process.env.OTEL_EXPORTER_OTLP_ENDPOINT) {
+    const handle = registerTelemetry({
+      endpoint: process.env.OTEL_EXPORTER_OTLP_ENDPOINT,
+      serviceName: process.env.OTEL_SERVICE_NAME ?? 'relaygrid-workflow-worker',
+      onError: (err) => logger.warn('otlp export failed', { error: String(err) }),
+    });
+    for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+      process.once(signal, () => void handle.shutdown());
+    }
+    logger.info('OTLP telemetry export wired', { endpoint: process.env.OTEL_EXPORTER_OTLP_ENDPOINT });
+  }
+
   const address = process.env.TEMPORAL_ADDRESS ?? 'localhost:7233';
   const namespace = process.env.TEMPORAL_NAMESPACE ?? 'default';
   const taskQueue = process.env.TEMPORAL_TASK_QUEUE ?? TASK_QUEUE;

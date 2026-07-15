@@ -56,6 +56,7 @@ const GRANTS: Record<Role, Permission[]> = {
     'keys:manage',
     'sla:read',
     'edi:process',
+    'compliance:erase',
     ...FREIGHT_OPS,
     'ping:create',
     'ping:read',
@@ -80,6 +81,7 @@ const GRANTS: Record<Role, Permission[]> = {
     'audit:report',
     'sla:read',
     'edi:process',
+    'compliance:erase',
     ...FREIGHT_OPS,
     'ping:create',
     'ping:read',
@@ -143,6 +145,8 @@ const GRANTS: Record<Role, Permission[]> = {
     'carriers:read',
     // Phase 5 — compliance analysts own audit / compliance reporting.
     'audit:report',
+    // Phase G4 — data-retention / right-to-erasure is a compliance function.
+    'compliance:erase',
     'ping:read',
   ],
   finance_analyst: ['rates:view', 'data:export', 'loads:read', 'bookings:read', 'ping:read'],
@@ -188,6 +192,7 @@ const GRANTS: Record<Role, Permission[]> = {
     'keys:manage',
     'sla:read',
     'edi:process',
+    'compliance:erase',
     ...FREIGHT_OPS,
     'ping:create',
     'ping:read',

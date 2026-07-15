@@ -43,6 +43,20 @@ const EnvSchema = z
       .enum(['true', 'false'])
       .default('false')
       .transform((v) => v === 'true'),
+
+    // ---- Observability (G4) ----
+    OTEL_EXPORTER_OTLP_ENDPOINT: z.string().optional(),
+    OTEL_SERVICE_NAME: z.string().default('relaygrid-api'),
+    OTEL_FLUSH_INTERVAL_MS: z.coerce.number().int().positive().default(5000),
+    METRICS_ENABLED: z
+      .enum(['true', 'false'])
+      .default('true')
+      .transform((v) => v === 'true'),
+
+    // ---- Resilience & compliance (G4) ----
+    DR_REGION: z.string().default('primary'),
+    DR_MIN_HEALTHY_REGIONS: z.coerce.number().int().nonnegative().default(2),
+    DATA_RETENTION_DAYS: z.coerce.number().int().positive().default(2555), // ~7y default
   })
   .superRefine((env, ctx) => {
     if (env.REPOSITORY_BACKEND === 'postgres' && !env.DATABASE_URL) {
@@ -96,6 +110,19 @@ export interface EdgeConfig {
   trustProxy: boolean;
 }
 
+export interface ObservabilityConfig {
+  otlpEndpoint?: string;
+  serviceName: string;
+  flushIntervalMs: number;
+  metricsEnabled: boolean;
+}
+
+export interface ResilienceConfig {
+  region: string;
+  minHealthyRegions: number;
+  dataRetentionDays: number;
+}
+
 export interface ApiConfig {
   nodeEnv: string;
   port: number;
@@ -106,6 +133,8 @@ export interface ApiConfig {
   databaseUrl?: string;
   auth: AuthConfig;
   edge: EdgeConfig;
+  observability: ObservabilityConfig;
+  resilience: ResilienceConfig;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
@@ -139,6 +168,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
       rateLimitWindowMs: e.RATE_LIMIT_WINDOW_MS,
       rateLimitMax: e.RATE_LIMIT_MAX,
       trustProxy: e.TRUST_PROXY,
+    },
+    observability: {
+      otlpEndpoint: e.OTEL_EXPORTER_OTLP_ENDPOINT || undefined,
+      serviceName: e.OTEL_SERVICE_NAME,
+      flushIntervalMs: e.OTEL_FLUSH_INTERVAL_MS,
+      metricsEnabled: e.METRICS_ENABLED,
+    },
+    resilience: {
+      region: e.DR_REGION,
+      minHealthyRegions: e.DR_MIN_HEALTHY_REGIONS,
+      dataRetentionDays: e.DATA_RETENTION_DAYS,
     },
   };
 }

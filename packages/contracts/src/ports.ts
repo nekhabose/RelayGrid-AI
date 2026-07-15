@@ -117,3 +117,17 @@ export interface IdempotencyStore {
 export interface AuditSink {
   record(entry: AuditRecord): Promise<void>;
 }
+
+/**
+ * Read-only, tenant-scoped query over the immutable audit log (spec §8.6). The
+ * write path ({@link AuditSink}) and the read path are separate ports so the
+ * durable Postgres backend can append via one and serve compliance reports via
+ * the other without loading the whole log into process memory. Implementations
+ * MUST scope to `ctx.tenantId` (RLS enforces it at the DB layer as well).
+ */
+export interface AuditQuery {
+  query(
+    ctx: RequestContext,
+    options?: { from?: string; to?: string; limit?: number },
+  ): Promise<AuditRecord[]>;
+}
