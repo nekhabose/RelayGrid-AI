@@ -16,4 +16,10 @@ export * from './review-service';
 export * from './outreach-service';
 export * from './voice-responder';
 export * from './cover-load-orchestrator';
+// Phase 2 — TMS & tracking, documents, email
+export * from './integration-service';
+export * from './tms-sync-service';
+export * from './tracking-service';
+export * from './document-service';
+export * from './email-service';
 export * from './application';

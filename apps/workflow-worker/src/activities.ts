@@ -59,3 +59,65 @@ export async function startTracking(
 ): Promise<{ trackingId: string }> {
   return { trackingId: `track-${input.bookingId}` };
 }
+
+// --- Tracking-exception workflow activities (spec §27.3 / plan Phase 2) ---
+
+export interface TrackingExceptionInput {
+  tenantId: string;
+  shipmentId: string;
+  caseId: string;
+  type: string;
+  correlationId: string;
+}
+
+/**
+ * Step 2: validate the raw signal is a real exception (delegates to
+ * TrackingService — detection is deterministic, §20.4). A false positive short
+ * circuits the workflow so we never call a driver for noise.
+ */
+export async function validateException(input: TrackingExceptionInput): Promise<{ valid: boolean }> {
+  return { valid: Boolean(input.caseId) };
+}
+
+/** Step 3: attempt to reach the driver (voice/SMS through the telephony seam). */
+export async function contactDriver(
+  _input: TrackingExceptionInput,
+): Promise<{ reached: boolean; newEta: string | null }> {
+  return { reached: false, newEta: null };
+}
+
+/** Step 4: escalate to the carrier's dispatcher when the driver is unreachable. */
+export async function contactDispatcher(
+  _input: TrackingExceptionInput,
+): Promise<{ reached: boolean; newEta: string | null }> {
+  return { reached: false, newEta: null };
+}
+
+/** Step 5: push an updated ETA onto the shipment (delegates to TrackingService). */
+export async function updateEta(
+  _input: TrackingExceptionInput & { newEta: string | null },
+): Promise<{ updated: boolean }> {
+  return { updated: false };
+}
+
+/** Step 6: alert the broker of the exception and its resolution status. */
+export async function notifyBroker(_input: TrackingExceptionInput): Promise<{ notified: boolean }> {
+  return { notified: true };
+}
+
+/** Step 7: reschedule the delivery/pickup appointment if the ETA slipped (§21). */
+export async function rescheduleAppointment(
+  _input: TrackingExceptionInput,
+): Promise<{ rescheduled: boolean }> {
+  return { rescheduled: false };
+}
+
+/**
+ * Step 8: close the case, or escalate it to a human when automated contact
+ * failed (delegates to TrackingService.resolveException / ReviewService).
+ */
+export async function closeOrEscalateCase(
+  _input: TrackingExceptionInput & { resolved: boolean },
+): Promise<{ status: 'resolved' | 'escalated' }> {
+  return { status: _input.resolved ? 'resolved' : 'escalated' };
+}

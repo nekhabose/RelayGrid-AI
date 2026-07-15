@@ -1,6 +1,6 @@
 import { proxyActivities, defineSignal, setHandler, condition } from '@temporalio/workflow';
 import type * as activities from './activities';
-import type { CoverLoadInput } from './activities';
+import type { CoverLoadInput, TrackingExceptionInput } from './activities';
 
 /**
  * Activity proxy with a retry policy. All external work goes through activities
@@ -13,6 +13,13 @@ const {
   runOutreachAndNegotiate,
   reserveAndBook,
   startTracking,
+  validateException,
+  contactDriver,
+  contactDispatcher,
+  updateEta,
+  notifyBroker,
+  rescheduleAppointment,
+  closeOrEscalateCase,
 } = proxyActivities<typeof activities>({
   startToCloseTimeout: '30 seconds',
   retry: { maximumAttempts: 5, initialInterval: '1 second', backoffCoefficient: 2 },
@@ -88,6 +95,41 @@ export async function trackShipmentWorkflow(input: {
   bookingId: string;
   loadId: string;
 }): Promise<{ bookingId: string; loadId: string }> {
-  // Phase 2 fills in GPS/check-call tracking; Phase 1 just proves the handoff.
+  // The shipment aggregate is created by TrackingService on `booking.confirmed`;
+  // this durable workflow is where long-running check-call scheduling lives.
   return { bookingId: input.bookingId, loadId: input.loadId };
+}
+
+export interface TrackingExceptionResult {
+  caseId: string;
+  status: 'resolved' | 'escalated' | 'ignored';
+}
+
+/**
+ * The tracking-exception workflow (spec §27.3 / plan Phase 2): detect → validate →
+ * contact driver → contact dispatcher → update ETA → notify broker → reschedule →
+ * close or escalate. Durable and retryable: each contact attempt is an idempotent
+ * activity, and a case that automated outreach cannot resolve escalates to a human
+ * rather than being silently closed.
+ */
+export async function trackingExceptionWorkflow(
+  input: TrackingExceptionInput,
+): Promise<TrackingExceptionResult> {
+  const validation = await validateException(input);
+  if (!validation.valid) return { caseId: input.caseId, status: 'ignored' };
+
+  // Try the driver first, then the dispatcher; capture any fresh ETA.
+  const driver = await contactDriver(input);
+  const dispatcher = driver.reached ? { reached: true, newEta: driver.newEta } : await contactDispatcher(input);
+  const newEta = driver.newEta ?? dispatcher.newEta;
+  if (newEta) {
+    await updateEta({ ...input, newEta });
+    await rescheduleAppointment(input);
+  }
+
+  await notifyBroker(input);
+
+  const resolved = driver.reached || dispatcher.reached;
+  const outcome = await closeOrEscalateCase({ ...input, resolved });
+  return { caseId: input.caseId, status: outcome.status };
 }

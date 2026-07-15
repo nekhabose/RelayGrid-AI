@@ -18,6 +18,8 @@ TOKEN_DRIVER=$(mint '{"userId":"u3","tenantId":"tenant-a","roles":["driver"]}')
 # Operations managers hold broker_config:manage + reviews:decide (dispatchers do not).
 TOKEN_MGR=$(mint '{"userId":"m1","tenantId":"tenant-a","roles":["operations_manager"]}')
 TOKEN_MGR_B=$(mint '{"userId":"m2","tenantId":"tenant-b","roles":["operations_manager"]}')
+# Administrators hold integrations:manage (Phase 2 connector registration).
+TOKEN_ADMIN=$(mint '{"userId":"ad1","tenantId":"tenant-a","roles":["administrator"]}')
 
 check() { # name expected actual
   if [ "$2" = "$3" ]; then
@@ -169,6 +171,104 @@ check "dashboard exposes activeCampaigns"  "yes" "$(printf '%s' "$DASH2" | grep 
 check "dashboard reviews queue gated -> 403" "403" "$(status GET /v1/dashboard/reviews "$TOKEN_A")"
 check "manager reads dashboard reviews -> 200" "200" "$(status GET /v1/dashboard/reviews "$TOKEN_MGR")"
 check "dashboard activity feed -> 200" "200" "$(status GET /v1/dashboard/activity "$TOKEN_A")"
+
+# ---------------------------------------------------------------------------
+# Phase 2 — TMS integration & sync (§25, §45.6).
+# ---------------------------------------------------------------------------
+echo "Phase 2 TMS integration & sync"
+
+# Connector registration is gated by integrations:manage (dispatcher lacks it).
+check "dispatcher cannot register integration -> 403" "403" "$(status POST /v1/integrations "$TOKEN_A" '{"category":"tms","provider":"AcmeTMS"}')"
+INT=$(jpost /v1/integrations "$TOKEN_ADMIN" '{"category":"tms","provider":"AcmeTMS","mappingConfig":{"V":"dry_van"}}')
+INT_ID=$(field "$INT" id)
+check "admin registers TMS connector"    "yes" "$([ -n "$INT_ID" ] && echo yes || echo no)"
+check "admin enables the connector -> 200" "200" "$(status POST "/v1/integrations/$INT_ID/enablement" "$TOKEN_ADMIN" '{"enabled":true}')"
+
+tms_load() { cat <<JSON
+{"externalId":"TMS-9000","reference":"REF-TMS-1","equipment":"V","commodity":"canned goods","weightLbs":$1,
+ "pickup":{"city":"Chicago","state":"IL","lat":41.85,"lng":-87.65,"windowStart":"$PK_START","windowEnd":"$PK_END"},
+ "delivery":{"city":"Dallas","state":"TX","lat":32.78,"lng":-96.8,"windowStart":"$DL_START","windowEnd":"$DL_END"},
+ "targetRateUsd":1900,"maxRateUsd":2500}
+JSON
+}
+# TMS webhook creates the mirrored load (idempotent per x-delivery-id).
+SYNC=$(curl -s -X POST "$BASE/v1/integrations/$INT_ID/tms/loads" -H "authorization: Bearer $TOKEN_ADMIN" \
+  -H 'content-type: application/json' -H 'x-delivery-id: wh-1' -d "$(tms_load 42000)")
+check "TMS webhook creates a load"       "yes" "$(printf '%s' "$SYNC" | grep -q '"action":"created"' && echo yes || echo no)"
+REPLAY_SYNC=$(curl -s -X POST "$BASE/v1/integrations/$INT_ID/tms/loads" -H "authorization: Bearer $TOKEN_ADMIN" \
+  -H 'content-type: application/json' -H 'x-delivery-id: wh-1' -d "$(tms_load 42000)")
+check "TMS webhook redelivery replays"   "true" "$(printf '%s' "$REPLAY_SYNC" | sed -n 's/.*"replayed":\([a-z]*\).*/\1/p')"
+# A fresh delivery with drift reconciles the uncommitted mirror.
+RECON=$(curl -s -X POST "$BASE/v1/integrations/$INT_ID/tms/loads" -H "authorization: Bearer $TOKEN_ADMIN" \
+  -H 'content-type: application/json' -d "$(tms_load 44000)")
+check "TMS drift reconciles the mirror"  "yes" "$(printf '%s' "$RECON" | grep -q '"action":"updated"' && echo yes || echo no)"
+check "integration event log -> 200"     "200" "$(status GET "/v1/integrations/$INT_ID/calls" "$TOKEN_ADMIN")"
+check "dead-letter queue -> 200"         "200" "$(status GET "/v1/integrations/$INT_ID/dead-letters" "$TOKEN_ADMIN")"
+check "dispatcher cannot sync TMS -> 403" "403" "$(status POST "/v1/integrations/$INT_ID/tms/loads" "$TOKEN_A" "$(tms_load 42000)")"
+
+# ---------------------------------------------------------------------------
+# Phase 2 — shipment tracking & exceptions (§20).
+# ---------------------------------------------------------------------------
+echo "Phase 2 shipment tracking & exceptions"
+
+# The Phase 1 booking auto-started a shipment (booking.confirmed → shipment.created).
+SHIPMENTS=$(curl -s "$BASE/v1/shipments" -H "authorization: Bearer $TOKEN_A")
+SHIP_ID=$(field "$SHIPMENTS" id)
+check "booking auto-started a shipment"  "yes" "$([ -n "$SHIP_ID" ] && echo yes || echo no)"
+check "record dispatched event -> 200"   "200" "$(status POST "/v1/shipments/$SHIP_ID/events" "$TOKEN_A" '{"type":"status_update","source":"tms","assertedStatus":"dispatched"}')"
+check "illegal transition -> 400"        "400" "$(status POST "/v1/shipments/$SHIP_ID/events" "$TOKEN_A" '{"type":"status_update","source":"tms","assertedStatus":"delivered"}')"
+check "shipment timeline -> 200"         "200" "$(status GET "/v1/shipments/$SHIP_ID/events" "$TOKEN_A")"
+
+NOW_MS=$(node -e "console.log(Date.now())")
+PAST_MS=$(node -e "console.log(Date.now()-2*3600*1000)")
+EXC=$(jpost "/v1/shipments/$SHIP_ID/check-exceptions" "$TOKEN_A" "{\"nowMs\":$NOW_MS,\"scheduledPickupMs\":$PAST_MS,\"arrivedPickup\":false}")
+check "exception detection finds missed_pickup" "yes" "$(printf '%s' "$EXC" | grep -q 'missed_pickup' && echo yes || echo no)"
+CASE_ID=$(printf '%s' "$EXC" | sed -n 's/.*"caseIds":\["\([^"]*\)".*/\1/p')
+check "open exceptions listed -> 200"    "200" "$(status GET '/v1/shipments/exceptions?status=open' "$TOKEN_A")"
+check "resolve exception -> 200"         "200" "$(status POST "/v1/shipments/exceptions/$CASE_ID/resolution" "$TOKEN_A" '{"status":"resolved","resolution":"driver reached"}')"
+check "re-resolve conflicts -> 409"      "409" "$(status POST "/v1/shipments/exceptions/$CASE_ID/resolution" "$TOKEN_A" '{"status":"escalated"}')"
+
+# ---------------------------------------------------------------------------
+# Phase 2 — documents / PoD (§22) & email agent (§16).
+# ---------------------------------------------------------------------------
+echo "Phase 2 documents & email agent"
+
+DOC=$(jpost /v1/documents "$TOKEN_A" "{\"type\":\"bill_of_lading\",\"channel\":\"email_attachment\",\"filename\":\"bol.pdf\",\"contentType\":\"application/pdf\",\"sizeBytes\":8000,\"checksum\":\"sum-smoke-1\",\"loadId\":\"$LOAD_ID\"}")
+DOC_ID=$(field "$DOC" documentId)
+check "document ingested"                "yes" "$([ -n "$DOC_ID" ] && echo yes || echo no)"
+check "classify document -> 200"         "200" "$(status POST "/v1/documents/$DOC_ID/classification" "$TOKEN_A" '{"type":"bill_of_lading","confidence":0.95,"extraction":{"reference":"REF-100"}}')"
+check "duplicate detected by checksum"   "true" "$(printf '%s' "$(jpost /v1/documents "$TOKEN_A" '{"type":"bill_of_lading","channel":"api","filename":"copy.pdf","contentType":"application/pdf","sizeBytes":8000,"checksum":"sum-smoke-1"}')" | sed -n 's/.*"duplicate":\([a-z]*\).*/\1/p')"
+# Drive the shipment through its lifecycle to `delivered` so the PoD can advance
+# it to `pod_received` (§20.2, §22) — the meaningful end-to-end check.
+event_body() { printf '{"type":"status_update","source":"driver_gps","assertedStatus":"%s"}' "$1"; }
+for st in en_route_pickup arrived_pickup loading picked_up in_transit arrived_delivery unloading delivered; do
+  status POST "/v1/shipments/$SHIP_ID/events" "$TOKEN_A" "$(event_body "$st")" >/dev/null
+done
+pod_body() { printf '{"channel":"mobile_upload","filename":"pod.jpg","contentType":"image/jpeg","sizeBytes":20000,"checksum":"pod-smoke-1","shipmentId":"%s"}' "$SHIP_ID"; }
+check "PoD upload -> 201"                "201" "$(status POST /v1/documents/proof-of-delivery "$TOKEN_A" "$(pod_body)")"
+check "PoD advanced shipment to pod_received" "pod_received" "$(curl -s "$BASE/v1/shipments/$SHIP_ID" -H "authorization: Bearer $TOKEN_A" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p')"
+
+# Email agent is gated by email:manage (managers have it, dispatchers do not).
+check "dispatcher cannot manage email -> 403" "403" "$(status POST /v1/emails "$TOKEN_A" '{"mailbox":"ops@b.com","from":"c@c.com","to":["ops@b.com"],"subject":"hi"}')"
+EMAIL=$(jpost /v1/emails "$TOKEN_MGR" '{"mailbox":"ops@broker.com","from":"dispatch@carrier.com","to":["ops@broker.com"],"subject":"Re: Load 42 status","bodyPreview":"rolling, eta tomorrow"}')
+EMAIL_ID=$(field "$EMAIL" id)
+check "email ingested & threaded"        "yes" "$([ -n "$EMAIL_ID" ] && echo yes || echo no)"
+check "classify email -> 200"            "200" "$(status POST "/v1/emails/$EMAIL_ID/classification" "$TOKEN_MGR" '{"classification":"tracking_update","confidence":0.92}')"
+PROC=$(jpost "/v1/emails/$EMAIL_ID/process" "$TOKEN_MGR" '{"draftBody":"Thanks, noted your ETA.","config":{"mode":"autonomous"}}')
+check "safe tracking reply auto-sends"   "yes" "$(printf '%s' "$PROC" | grep -q '"action":"send"' && echo yes || echo no)"
+
+# A money-adjacent rate offer is held for human approval even in autonomous mode.
+EMAIL2=$(jpost /v1/emails "$TOKEN_MGR" '{"mailbox":"ops@broker.com","from":"dispatch@carrier.com","to":["dispatch@carrier.com"],"subject":"Rate for Load 42"}')
+EMAIL2_ID=$(field "$EMAIL2" id)
+status POST "/v1/emails/$EMAIL2_ID/classification" "$TOKEN_MGR" '{"classification":"rate_offer","confidence":0.9}' >/dev/null
+PROC2=$(jpost "/v1/emails/$EMAIL2_ID/process" "$TOKEN_MGR" '{"draftBody":"We can do $2000.","config":{"mode":"autonomous"}}')
+check "rate offer held for approval"     "yes" "$(printf '%s' "$PROC2" | grep -q '"action":"await_approval"' && echo yes || echo no)"
+check "operator approves the draft -> 200" "200" "$(status POST "/v1/emails/$EMAIL2_ID/approval" "$TOKEN_MGR" '{"send":true}')"
+
+# Dashboard now surfaces tracking (§20, §41.1).
+DASH3=$(curl -s "$BASE/v1/dashboard" -H "authorization: Bearer $TOKEN_A")
+check "dashboard exposes activeShipments" "yes" "$(printf '%s' "$DASH3" | grep -q activeShipments && echo yes || echo no)"
+check "dashboard exposes openExceptions"  "yes" "$(printf '%s' "$DASH3" | grep -q openExceptions && echo yes || echo no)"
 
 echo "-------------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"

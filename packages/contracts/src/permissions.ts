@@ -47,6 +47,12 @@ export const PERMISSIONS = [
   'bookings:read',
   'broker_config:manage',
   'reviews:decide',
+  // Phase 2 permissions (TMS & tracking, documents, email)
+  'integrations:sync',
+  'tracking:read',
+  'tracking:manage',
+  'documents:manage',
+  'email:manage',
   // Phase 0 reference-flow permissions
   'ping:create',
   'ping:read',

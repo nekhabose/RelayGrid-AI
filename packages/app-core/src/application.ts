@@ -12,9 +12,16 @@ import type {
 import type {
   BrokerConfig,
   Carrier,
+  DocumentRecord,
+  EmailMessage,
+  ExceptionCase,
+  Integration,
+  IntegrationCall,
   Load,
   Ping,
   ReviewRequest,
+  Shipment,
+  TrackingEvent,
   TruckAvailability,
 } from '@relaygrid/domain';
 import { InMemoryEventBus, InMemoryIdempotencyStore } from '@relaygrid/events';
@@ -39,6 +46,12 @@ import { BrokerConfigService } from './broker-config-service';
 import { ReviewService } from './review-service';
 import { OutreachService } from './outreach-service';
 import { CoverLoadOrchestrator } from './cover-load-orchestrator';
+import { IntegrationService } from './integration-service';
+import { TmsSyncService, type TmsLink } from './tms-sync-service';
+import { TrackingService } from './tracking-service';
+import { DocumentService } from './document-service';
+import { EmailService } from './email-service';
+import type { RequestContext } from '@relaygrid/contracts';
 import type { ServiceDeps } from './service-context';
 
 /**
@@ -59,6 +72,11 @@ export interface Application {
   reviewService: ReviewService;
   outreachService: OutreachService;
   coverLoad: CoverLoadOrchestrator;
+  integrationService: IntegrationService;
+  tmsSyncService: TmsSyncService;
+  trackingService: TrackingService;
+  documentService: DocumentService;
+  emailService: EmailService;
   ports: {
     pings: Repository<Ping>;
     loads: MutableRepository<Load>;
@@ -67,6 +85,14 @@ export interface Application {
     brokerConfigs: MutableRepository<BrokerConfig>;
     reviews: MutableRepository<ReviewRequest>;
     bookings: BookingStore;
+    integrations: MutableRepository<Integration>;
+    integrationCalls: Repository<IntegrationCall>;
+    tmsLinks: Repository<TmsLink>;
+    shipments: MutableRepository<Shipment>;
+    trackingEvents: Repository<TrackingEvent>;
+    exceptions: MutableRepository<ExceptionCase>;
+    documents: MutableRepository<DocumentRecord>;
+    emails: MutableRepository<EmailMessage>;
     events: EventBus;
     workflows: WorkflowClient;
     audit: AuditSink;
@@ -88,6 +114,16 @@ export interface BuildOptions {
   brokerConfigs?: MutableRepository<BrokerConfig>;
   reviews?: MutableRepository<ReviewRequest>;
   bookings?: BookingStore;
+  integrations?: MutableRepository<Integration>;
+  integrationCalls?: Repository<IntegrationCall>;
+  tmsLinks?: Repository<TmsLink>;
+  shipments?: MutableRepository<Shipment>;
+  trackingEvents?: Repository<TrackingEvent>;
+  exceptions?: MutableRepository<ExceptionCase>;
+  documents?: MutableRepository<DocumentRecord>;
+  emails?: MutableRepository<EmailMessage>;
+  /** Auto-start shipment tracking when a booking is confirmed (default true). */
+  autoStartTracking?: boolean;
   events?: EventBus;
   workflows?: WorkflowClient;
   audit?: AuditSink;
@@ -110,6 +146,14 @@ export function buildApplication(options: BuildOptions = {}): Application {
   const brokerConfigs = options.brokerConfigs ?? new InMemoryStore<BrokerConfig>();
   const reviews = options.reviews ?? new InMemoryStore<ReviewRequest>();
   const bookings = options.bookings ?? new InMemoryBookingStore();
+  const integrations = options.integrations ?? new InMemoryStore<Integration>();
+  const integrationCalls = options.integrationCalls ?? new InMemoryRepository<IntegrationCall>();
+  const tmsLinks = options.tmsLinks ?? new InMemoryRepository<TmsLink>();
+  const shipments = options.shipments ?? new InMemoryStore<Shipment>();
+  const trackingEvents = options.trackingEvents ?? new InMemoryRepository<TrackingEvent>();
+  const exceptions = options.exceptions ?? new InMemoryStore<ExceptionCase>();
+  const documents = options.documents ?? new InMemoryStore<DocumentRecord>();
+  const emails = options.emails ?? new InMemoryStore<EmailMessage>();
 
   const base: ServiceDeps = { events, workflows, audit, idempotency, ids, clock, logger };
 
@@ -134,6 +178,50 @@ export function buildApplication(options: BuildOptions = {}): Application {
     brokerConfigs,
   });
 
+  // Phase 2 services.
+  const integrationService = new IntegrationService({ ...base, integrations, calls: integrationCalls });
+  const trackingService = new TrackingService({ ...base, shipments, trackingEvents, exceptions });
+  const documentService = new DocumentService({ ...base, documents, loads, trackingService });
+  const emailService = new EmailService({ ...base, emails });
+  const tmsSyncService = new TmsSyncService({
+    ...base,
+    loadService,
+    loads,
+    links: tmsLinks,
+    integrations,
+    integrationService,
+    reviewService,
+  });
+
+  // Event-driven tracking handoff (spec §19.1 step 14): a confirmed booking starts
+  // a shipment. Reconstructs a system context from the event envelope so tracking
+  // begins autonomously without an inbound request.
+  if (options.autoStartTracking !== false) {
+    events.subscribe('booking.confirmed', async (event) => {
+      const payload = event.payload as { loadId?: string; carrierId?: string };
+      if (!payload.loadId || !payload.carrierId) return;
+      const systemCtx: RequestContext = {
+        tenantId: event.tenantId,
+        userId: 'system',
+        roles: ['integration_service'],
+        correlationId: event.correlationId,
+        actorType: 'system',
+      };
+      try {
+        await trackingService.startShipment(systemCtx, {
+          loadId: payload.loadId,
+          bookingId: event.aggregateId,
+          carrierId: payload.carrierId,
+        });
+      } catch (err) {
+        logger.error('failed to auto-start shipment tracking', {
+          bookingId: event.aggregateId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+  }
+
   return {
     pingService,
     loadService,
@@ -146,6 +234,11 @@ export function buildApplication(options: BuildOptions = {}): Application {
     reviewService,
     outreachService,
     coverLoad,
+    integrationService,
+    tmsSyncService,
+    trackingService,
+    documentService,
+    emailService,
     ports: {
       pings,
       loads,
@@ -154,6 +247,14 @@ export function buildApplication(options: BuildOptions = {}): Application {
       brokerConfigs,
       reviews,
       bookings,
+      integrations,
+      integrationCalls,
+      tmsLinks,
+      shipments,
+      trackingEvents,
+      exceptions,
+      documents,
+      emails,
       events,
       workflows,
       audit,

@@ -14,6 +14,10 @@ import { BookingsController } from './bookings/bookings.controller';
 import { DashboardController } from './dashboard/dashboard.controller';
 import { BrokerConfigController } from './broker-config/broker-config.controller';
 import { ReviewsController } from './reviews/reviews.controller';
+import { IntegrationsController } from './integrations/integrations.controller';
+import { TrackingController } from './tracking/tracking.controller';
+import { DocumentsController } from './documents/documents.controller';
+import { EmailController } from './email/email.controller';
 
 @Module({})
 export class AppModule {
@@ -30,6 +34,10 @@ export class AppModule {
         BookingsController,
         BrokerConfigController,
         ReviewsController,
+        IntegrationsController,
+        TrackingController,
+        DocumentsController,
+        EmailController,
         DashboardController,
       ],
       providers: [

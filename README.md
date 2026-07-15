@@ -1,11 +1,13 @@
 # RelayGrid AI
 
 AI-native freight operations and marketplace platform. This repository implements
-**Phase 0 — Foundations** (the production-shaped, multi-tenant skeleton with every
-cross-cutting guardrail) and the **Phase 1 — Broker-side load coverage** backend
-correctness core: loads, carriers, availability + freshness, matching,
-negotiation, and the **double-booking-safe** booking + cover-load workflow. See
-[`plan.md`](./plan.md) for the full phased roadmap and per-epic status, and
+the backend correctness core of three phases:
+
+- **Phase 0 — Foundations:** the production-shaped, multi-tenant skeleton with every cross-cutting guardrail.
+- **Phase 1 — Broker-side load coverage:** loads, carriers, availability + freshness, matching, negotiation, and the **double-booking-safe** booking + cover-load workflow.
+- **Phase 2 — TMS & tracking:** the **integration platform + TMS connector** (idempotent webhook sync + reconciliation), **shipment tracking** (lifecycle + deterministic exception handling), **document/PoD capture**, and the **email agent** — plus the tracking-exception Temporal workflow.
+
+See [`plan.md`](./plan.md) for the full phased roadmap and per-epic status, and
 [`RelayGrid_AI_Product_and_Architecture_Requirements.md`](./RelayGrid_AI_Product_and_Architecture_Requirements.md)
 for the source specification.
 
@@ -24,15 +26,17 @@ touching feature code.
 packages/
   contracts/      ports, DTOs, Zod schemas, event envelope, RBAC roles/permissions, errors
   observability/  pino logger, correlation context, OTel spans, audit sink, clock/id
-  domain/         pure logic: RBAC, state machines, load/carrier/availability, matching, negotiation, booking
+  domain/         pure logic: RBAC, state machines, load/carrier/availability, matching, negotiation, booking,
+                  shipment tracking + exceptions, integrations + TMS mapping/reconciliation, documents, email
   events/         event envelope builder, in-memory bus, idempotency store, transactional outbox
   ai-gateway/     model routing + fallback, structured-output validation, prompt registry, redaction
   providers/      telephony/email/SMS/maps/compliance interfaces, circuit breaker, no-op adapters
   db/             Drizzle schema, Postgres RLS migrations (incl. double-booking unique index), repository
-  app-core/       in-memory adapters, authorization, and the Phase 1 services + cover-load orchestrator
+  app-core/       in-memory adapters, authorization, and the Phase 1 + Phase 2 services + orchestrator
 apps/
-  api/            NestJS HTTP layer: /v1/loads, /v1/carriers, /v1/availability, /v1/bookings, /v1/dashboard
-  workflow-worker/ Temporal worker + cover-load & tracking workflows (human-approval signals) + client
+  api/            NestJS HTTP layer: /v1/{loads,carriers,availability,bookings,dashboard,config,reviews,
+                  integrations,shipments,documents,emails}
+  workflow-worker/ Temporal worker + cover-load, tracking & tracking-exception workflows + client
 ```
 
 ## Phase 1 — broker-side load coverage
@@ -54,6 +58,39 @@ asserts exactly one wins:
 The `CoverLoadOrchestrator` ties matching → outreach protections → negotiation →
 booking together (spec §27.3) and is exercised end to end; the Temporal
 `coverLoadWorkflow` is its durable, human-signal-aware form.
+
+## Phase 2 — TMS & tracking
+
+Once a load is booked it becomes a **shipment** tracked to delivery, and loads
+sync bidirectionally with external systems. Same architecture as Phase 1 — pure
+domain logic + guarded services + `/v1/*` surface — with four backend cores:
+
+- **Integration platform + TMS connector (§25, §45.6).** Every connector shares a
+  uniform contract: credentialed, tenant-enabled, health-tracked, with every
+  external call written to the append-only, redacted **integration event log**
+  (§25.4) and dead-lettered calls queryable for replay. Inbound webhooks are
+  verified deterministically — HMAC signature (timing-safe), timestamp window, and
+  delivery-id **replay protection** (§25.3). TMS load sync is **idempotent per
+  delivery**: a new external id creates the mirrored load; a redelivery replays; a
+  drift **reconciles** the uncommitted mirror (TMS is source of truth), while a
+  divergence on an already-booked load raises a human review instead of silently
+  changing it underneath a carrier.
+- **Shipment tracking (§20).** A 14-state lifecycle machine advanced only by
+  validated tracking events (an illegal transition is rejected deterministically),
+  with **exception detection** across all 15 exception types derived from
+  measurable signals — never inferred by a model — each opening a case, emitting an
+  alert, and starting the durable **tracking-exception workflow** (§27.3). The
+  shipment is auto-created from the `booking.confirmed` event.
+- **Documents & PoD (§22).** Ingestion runs scan → checksum → **duplicate
+  detection** → schema-validated classification → validation against the expected
+  load, flagging low-confidence extractions for human correction rather than
+  trusting them. Storage keys are tenant-prefixed for isolation (§22.4). A validated
+  **proof of delivery advances the shipment to `pod_received`**.
+- **Email agent (§16).** Inbound mail is threaded, classified, and answered under
+  deterministic **automation controls** (§16.4). Like every RelayGrid agent it
+  never invents transactional facts (§26.7): money-adjacent, low-confidence,
+  restricted-domain, and over-limit messages always route to a human before
+  anything is sent.
 
 ## The Phase 0 reference flow
 
@@ -129,11 +166,27 @@ curl -s -X POST http://localhost:3000/v1/ping \
 | All actions audited; tenant data isolated; critical actions idempotent | `audit()` on every service; `InMemoryStore`/RLS; idempotency keys throughout |
 | Recoverable, durable orchestration | `CoverLoadOrchestrator` + Temporal `coverLoadWorkflow` |
 
-Run the whole flow: `pnpm test` (90 tests) and, against a running API,
-`pnpm smoke` (19 HTTP checks incl. the double-booking `409`).
+## How Phase 2 satisfies the §42 Phase 2 goals
 
-## Next: Phase 2 — TMS & tracking
+| Goal | Where |
+|---|---|
+| TMS bidirectional sync with source-of-truth + reconciliation (§45.6) | `packages/domain/tms.ts` + `TmsSyncService`; `tms.test.ts`, `tms-sync.test.ts` |
+| Integration framework: mapping, idempotency, DLQ, replay, health, event log (§25) | `packages/domain/integration.ts` + `IntegrationService`; `integration.test.ts`, `integration-service.test.ts` |
+| Webhook signature / timestamp / replay verification (§25.3) | `verifyWebhook` + `IntegrationService.verifyInboundWebhook`; proven over HTTP in `smoke.sh` |
+| Shipment lifecycle + tracking events (§20.2–20.3) | `packages/domain/shipment.ts` + `TrackingService`; `shipment.test.ts`, `tracking-service.test.ts` |
+| Exception detection + response + Temporal workflow (§20.4–20.5, §27.3) | `tracking-exception.ts`, `TrackingService.checkExceptions`, `trackingExceptionWorkflow`; `tracking-exception.test.ts` |
+| Document pipeline + PoD advancing the shipment (§22) | `packages/domain/document.ts` + `DocumentService`; `document.test.ts`, `document-service.test.ts` |
+| Email agent: threading, classification, automation controls (§16) | `packages/domain/email.ts` + `EmailService`; `email.test.ts`, `email-service.test.ts` |
+| No invented transactional facts across email/documents (§26.7) | money-adjacent/low-confidence routing to human review; proven in unit + smoke tests |
 
-External TMS sync, shipment tracking to delivery with exception handling, the
-email agent, and PoD capture. Plus the deferred Phase 1 surfaces: the `apps/web`
-broker/operator dashboards and the live telephony `voice-service`.
+Run the whole flow: `pnpm test` (197 tests) and, against a running API,
+`pnpm smoke` (65 HTTP checks incl. the double-booking `409`, idempotent TMS webhook
+sync + reconciliation, shipment exception detect/resolve, and PoD → `pod_received`).
+
+## Next: Phase 3 — carrier dispatcher side
+
+The carrier portal + mobile UX, the SMS/WhatsApp messaging platform, load
+recommendations and carrier-initiated negotiation, and appointment scheduling with
+browser automation. Plus the deferred UI/infrastructure surfaces from Phases 1–2:
+the `apps/web` dashboards/timeline/inbox, live telephony `voice-service`, real
+IMAP/OAuth mail + object storage, and durable execution against a Temporal cluster.

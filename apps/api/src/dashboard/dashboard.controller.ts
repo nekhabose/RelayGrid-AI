@@ -18,6 +18,13 @@ const AGENT_ACTIONS = new Set([
   'review.raise',
   'review.decide',
   'coverload.complete',
+  // Phase 2 autonomous activity
+  'tms.sync',
+  'tms.reconcile',
+  'shipment.track',
+  'shipment.exception',
+  'document.classify',
+  'email.process',
 ]);
 
 /**
@@ -46,12 +53,20 @@ export class DashboardController {
     const reviews = await this.app.ports.reviews.list(ctx);
     const pendingApprovals = reviews.filter((r) => r.status === 'pending').length;
 
+    // Phase 2 — in-flight shipments and open tracking exceptions (§20, §41.1).
+    const shipments = await this.app.ports.shipments.list(ctx);
+    const activeShipments = shipments.filter((s) => !['delivered', 'pod_received', 'closed'].includes(s.status)).length;
+    const exceptions = await this.app.ports.exceptions.list(ctx);
+    const openExceptions = exceptions.filter((e) => e.status === 'open' || e.status === 'acknowledged').length;
+
     return {
       totalLoads: loads.length,
       openLoads: open.length,
       bookedLoads: booked.length,
       activeCampaigns: active.length,
       pendingApprovals,
+      activeShipments,
+      openExceptions,
       loadsByStatus: byStatus,
       uncovered: open.map((l) => ({ id: l.id, reference: l.reference, status: l.status })),
     };

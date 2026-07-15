@@ -23,9 +23,10 @@ Per scoping decisions: **Phase 0 (Foundations) + Phase 1 (Broker load coverage)*
 |---|---|---|
 | Phase 0 — Foundations | ✅ Done | Production-shaped skeleton; guarded ping flow proven end to end (auth→policy→domain→event→workflow→audit), tenant isolation + idempotency tests. |
 | Phase 1 — Broker load coverage | 🟡 Backend complete | **Entire backend correctness core complete and tested** — loads, carriers, availability+freshness, matching, negotiation, booking (double-booking-safe), cover-load workflow, **broker configuration**, **outreach wave orchestration**, the **voice-extraction guardrail**, and the **human-in-the-loop approval queue** all run end to end (`/v1/*` API + smoke test). Three items remain, each needing real infrastructure this environment can't host: web dashboard UI (`apps/web`), live telephony `voice-service`, and durable Temporal wave execution against a running cluster. |
-| Phases 2–5 | ⬜ Not started | Strategic outlines only. |
+| Phase 2 — TMS & Tracking | 🟡 Backend complete | **Entire Phase 2 backend correctness core complete and tested** — the **integration platform + TMS connector** (mapping, idempotent webhook sync, reconciliation, integration event log, DLQ, webhook signature/timestamp/replay verification), **shipment tracking** (lifecycle state machine, tracking events, deterministic exception detection + response, exception cases), the **tracking-exception Temporal workflow**, **document management + PoD capture** (scan, checksum dedupe, classification, validation, tenant-isolated storage keys), and the **email agent** (threading, classification, automation controls) all run end to end (`/v1/*` API + smoke test). Deferred, needing real infrastructure: web timeline/inbox UI (`apps/web`), live driver check-call telephony, real IMAP/OAuth mail + object storage + malware scanner, and durable execution against a running Temporal cluster. |
+| Phases 3–5 | ⬜ Not started | Strategic outlines only. |
 
-**Verification at a glance (as of this revision):** `pnpm -r build` clean · `pnpm lint` clean · `pnpm test` → **117 passing** (74 domain unit + 43 app-core/infra incl. the double-booking concurrency proof) · `pnpm smoke` → **35/35** HTTP checks incl. the double-booking `409`, broker-config versioning/isolation, and the RBAC-gated approval queue proven over HTTP.
+**Verification at a glance (as of this revision):** `pnpm -r build` clean · `pnpm lint` clean · `pnpm test` → **197 passing** (131 domain unit + 66 app-core/infra incl. the double-booking concurrency proof) · `pnpm smoke` → **65/65** HTTP checks incl. the double-booking `409`, broker-config versioning/isolation, the RBAC-gated approval queue, **idempotent TMS webhook sync + reconciliation**, **shipment lifecycle + exception detect/resolve (409 on re-resolve)**, **PoD advancing a shipment to `pod_received`**, and the **email agent's money-adjacent human-approval routing** — all proven over HTTP.
 
 ---
 
@@ -239,9 +240,24 @@ Broker creates/imports a load → system identifies qualified carriers → calls
 
 ---
 
-# Phase 2 — TMS & Tracking (outline, = spec §42 Phase 2)
+# Phase 2 — TMS & Tracking (detailed, = spec §42 Phase 2) — 🟡 Backend complete (UI / live infra deferred)
 
-**Goal:** Loads sync with external systems; shipments are tracked to delivery with exception handling.
+**Goal:** Loads sync with external systems; shipments are tracked to delivery with exception handling. Built to the same standard as Phase 1: pure, exhaustively unit-tested domain logic in `packages/domain`; application services in `packages/app-core` following the guarded flow (auth → idempotency → domain → repo → event → workflow → audit); `/v1/*` HTTP surface; and an end-to-end smoke test. UI and live infrastructure are deferred exactly as in Phase 1.
+
+### Phase 2 epic status
+
+| Epic | Status | Delivered |
+|---|---|---|
+| 2.1 Integration platform + TMS connector | ✅ Done (backend) | `integration.ts` domain (connector config, **integration event log §25.4**, **webhook verification §25.3** — HMAC signature, timestamp window, delivery-id replay protection) + `tms.ts` (data-driven **mapping §25.2**, **reconciliation §45.6**) + `IntegrationService` (register/enable, call log, health, DLQ) + `TmsSyncService` (**idempotent webhook sync**, create-or-reconcile, committed-load conflicts raise a review) + `/v1/integrations*` incl. the TMS webhook + tests. Load source expanded to `tms`/`webhook`/`edi`. Live OAuth/secret rotation deferred. |
+| 2.2 Shipment tracking | ✅ Done (backend) | `shipment.ts` (14-state **lifecycle machine §20.2**, tracking-event model §20.3, sources §20.1) + `tracking-exception.ts` (**deterministic detection §20.4** across all 15 exception types, **response planning §20.5**, exception cases) + `TrackingService` (auto-start on `booking.confirmed`, record events, screen exceptions, resolve with optimistic-lock 409 guard) + `/v1/shipments*` + tests. |
+| 2.3 Tracking-exception workflow | ✅ Done (seam) | Temporal `trackingExceptionWorkflow` (§27.3): detect → validate → contact driver → contact dispatcher → update ETA → notify broker → reschedule → close/escalate; idempotent activity seams. Started by `TrackingService.checkExceptions`. Durable execution against a live cluster deferred. |
+| 2.4 Documents & PoD | ✅ Done (backend) | `document.ts` (types §22.1, channels §22.2, **processing pipeline §22.3** — scan, checksum dedupe, classify, validate-against-load, low-confidence flag, **tenant-prefixed storage keys §22.4**) + `DocumentService` (ingest, classify, **PoD advances the shipment to `pod_received`**, signed-URL seam) + `/v1/documents*` + tests. Real malware scanner / object storage deferred. Driver check-call voice agent shares the deferred `voice-service`. |
+| 2.5 Email agent | ✅ Done (backend) | `email.ts` (**classification taxonomy §16.3**, **automation controls §16.4** — draft/approval/autonomous, confidence + restricted-domain + sending-limit gates, threading §16.2, **§26.7 no-invented-facts guardrail**) + `EmailService` (ingest, classify, policy-decided process, operator approval) + `/v1/emails*` + tests. Money-adjacent/low-confidence/restricted messages always route to a human. Live IMAP/OAuth ingestion deferred. |
+| 2.6 Dashboard & audit surface | ✅ Done (backend) | `/v1/dashboard` now reports **active shipments** and **open exceptions**; the agent-activity feed includes the Phase 2 autonomous actions (`tms.sync`, `shipment.track`, `shipment.exception`, `document.classify`, `email.process`). Timeline/inbox web UI deferred (`apps/web`). |
+
+**What ships vs. what's deferred (same split as Phase 1):** every backend correctness guarantee — idempotent sync, deterministic exception detection, no-invented-facts email/document guardrails, tenant isolation, optimistic-lock concurrency — is implemented and tested. Deferred items each require infrastructure this environment can't host: the `apps/web` timeline/inbox UI, live driver check-call telephony, real IMAP/OAuth mail + S3 object storage + malware scanning, and durable execution against a running Temporal cluster.
+
+**Original scope (spec §42 Phase 2), all covered above:**
 - **TMS connector + webhooks** (spec §25): first connector behind the integration framework (OAuth, retry, idempotency, mapping, DLQ, replay, health, integration event log §25.4). Load creation source expands to TMS API / webhook / EDI.
 - **Shipment tracking** (§20): sources (driver GPS, mobile web link, TMS, SMS/voice check calls), lifecycle (§20.2), tracking events (§20.3), exception detection (§20.4) + response (§20.5).
 - **Tracking-exception Temporal workflow** (§27.3): detect → validate → contact driver → contact dispatcher → update ETA → notify broker → reschedule appointment → close/escalate.

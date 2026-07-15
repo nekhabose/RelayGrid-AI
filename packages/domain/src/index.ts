@@ -14,3 +14,10 @@ export * from './broker-config';
 export * from './outreach';
 export * from './escalation';
 export * from './voice';
+// Phase 2 — TMS & tracking, documents, email
+export * from './shipment';
+export * from './tracking-exception';
+export * from './integration';
+export * from './tms';
+export * from './document';
+export * from './email';
