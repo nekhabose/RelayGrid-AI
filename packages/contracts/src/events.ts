@@ -1,0 +1,52 @@
+import { z } from 'zod';
+
+/** Canonical event catalog (spec §30.1). Extended per phase. */
+export const EVENT_TYPES = [
+  'load.created',
+  'load.updated',
+  'load.opened',
+  'carrier.created',
+  'carrier.verified',
+  'match.generated',
+  'outreach.started',
+  'offer.submitted',
+  'offer.accepted',
+  'reservation.created',
+  'booking.confirmed',
+  'carrier.fell_off',
+  'shipment.dispatched',
+  'shipment.delivered',
+  'document.received',
+  'risk.detected',
+  'review.requested',
+  'review.completed',
+  // Phase 0 reference-flow event
+  'ping.created',
+] as const;
+
+export type EventType = (typeof EVENT_TYPES)[number];
+
+/**
+ * Event envelope (spec §30.2). Every domain event carries full lineage
+ * (correlation + causation), tenant, actor, and schema versioning so the event
+ * log is replayable and auditable.
+ */
+export const EventEnvelopeSchema = z.object({
+  id: z.string().min(1),
+  type: z.string().min(1),
+  version: z.number().int().nonnegative(),
+  tenantId: z.string().min(1),
+  aggregateId: z.string().min(1),
+  aggregateType: z.string().min(1),
+  occurredAt: z.string().datetime(),
+  correlationId: z.string().min(1),
+  causationId: z.string().nullable(),
+  actor: z.object({
+    type: z.enum(['user', 'system', 'agent']),
+    id: z.string().min(1),
+  }),
+  payload: z.record(z.unknown()),
+  schemaVersion: z.number().int().positive(),
+});
+
+export type EventEnvelope = z.infer<typeof EventEnvelopeSchema>;

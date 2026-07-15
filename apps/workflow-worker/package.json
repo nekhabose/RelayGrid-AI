@@ -1,0 +1,21 @@
+{
+  "name": "@relaygrid/workflow-worker",
+  "version": "0.0.0",
+  "private": true,
+  "type": "commonjs",
+  "main": "dist/worker.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/worker.js",
+    "dev": "tsx watch src/worker.ts"
+  },
+  "dependencies": {
+    "@relaygrid/contracts": "workspace:*",
+    "@relaygrid/observability": "workspace:*",
+    "@temporalio/activity": "^1.11.7",
+    "@temporalio/client": "^1.11.7",
+    "@temporalio/worker": "^1.11.7",
+    "@temporalio/workflow": "^1.11.7"
+  }
+}

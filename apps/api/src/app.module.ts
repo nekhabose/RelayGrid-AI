@@ -1,0 +1,26 @@
+import { Module, type DynamicModule } from '@nestjs/common';
+import { APP_FILTER } from '@nestjs/core';
+import type { Application } from '@relaygrid/app-core';
+import { APP_TOKEN } from './app.tokens';
+import { AuthGuard } from './common/auth.guard';
+import { RbacGuard } from './common/rbac.guard';
+import { DomainExceptionFilter } from './common/domain-exception.filter';
+import { HealthController } from './health/health.controller';
+import { PingController } from './ping/ping.controller';
+
+@Module({})
+export class AppModule {
+  /** Bind the composed Application into the DI container. */
+  static forRoot(app: Application): DynamicModule {
+    return {
+      module: AppModule,
+      controllers: [HealthController, PingController],
+      providers: [
+        { provide: APP_TOKEN, useValue: app },
+        AuthGuard,
+        RbacGuard,
+        { provide: APP_FILTER, useClass: DomainExceptionFilter },
+      ],
+    };
+  }
+}

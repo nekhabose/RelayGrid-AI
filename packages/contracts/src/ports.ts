@@ -1,0 +1,78 @@
+import type { RequestContext, TenantOwned } from './context';
+import type { EventEnvelope } from './events';
+import type { AuditRecord } from './audit';
+
+/**
+ * Ports (hexagonal boundaries). Domain and application code depends only on
+ * these interfaces; concrete adapters (Postgres, SQS, Temporal, ...) are wired
+ * at the composition root. This is what keeps future service extraction a
+ * refactor rather than a rewrite (plan: boundary rule).
+ */
+
+export interface Clock {
+  now(): Date;
+}
+
+export interface IdGenerator {
+  uuid(): string;
+}
+
+export interface Logger {
+  debug(msg: string, fields?: Record<string, unknown>): void;
+  info(msg: string, fields?: Record<string, unknown>): void;
+  warn(msg: string, fields?: Record<string, unknown>): void;
+  error(msg: string, fields?: Record<string, unknown>): void;
+  child(fields: Record<string, unknown>): Logger;
+}
+
+/**
+ * Tenant-scoped repository. Every method takes a RequestContext; implementations
+ * MUST scope all reads and writes to `ctx.tenantId` and reject cross-tenant
+ * access (spec §4.6). There is no un-scoped query surface.
+ */
+export interface Repository<T extends TenantOwned> {
+  insert(ctx: RequestContext, entity: T): Promise<T>;
+  findById(ctx: RequestContext, id: string): Promise<T | null>;
+  list(ctx: RequestContext): Promise<T[]>;
+}
+
+export interface EventBus {
+  publish(event: EventEnvelope): Promise<void>;
+  /** In-process subscription for the reference bus; real bus uses SQS consumers. */
+  subscribe(type: string, handler: (event: EventEnvelope) => Promise<void> | void): void;
+}
+
+export interface StartWorkflowOptions {
+  workflowId: string;
+  tenantId: string;
+  correlationId: string;
+}
+
+export interface WorkflowHandle {
+  workflowId: string;
+}
+
+export interface WorkflowClient {
+  start(
+    name: string,
+    args: Record<string, unknown>,
+    options: StartWorkflowOptions,
+  ): Promise<WorkflowHandle>;
+}
+
+/**
+ * Idempotency store (spec §18.4, §26.5). `remember` runs `fn` at most once per
+ * (tenant, key); a replay returns the stored result and reports replayed=true so
+ * side effects (events, workflows) are not duplicated.
+ */
+export interface IdempotencyStore {
+  remember<T>(
+    tenantId: string,
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<{ value: T; replayed: boolean }>;
+}
+
+export interface AuditSink {
+  record(entry: AuditRecord): Promise<void>;
+}

@@ -1,0 +1,274 @@
+# RelayGrid AI — Phased Implementation Plan
+
+## Context
+
+RelayGrid AI is a greenfield, AI-native freight operations and marketplace platform. The project directory currently contains only the requirements specification (`RelayGrid_AI_Product_and_Architecture_Requirements.md`, 47 sections) — there is no code yet. This plan converts that specification into an executable, phase-by-phase engineering roadmap.
+
+The defining architectural stance (spec §44, §47) drives every decision below:
+
+- **AI agents interpret and propose; domain services validate and execute.** Transactional truth never lives in a prompt, transcript, or LLM output.
+- **Durable workflows from day one.** Freight processes are long-running (hours to days) and must survive restarts, provider outages, and delayed human responses — never ad-hoc background jobs.
+- **PostgreSQL + PostGIS is the system of record.** Specialized stores added only on proven need.
+- **Everything is multi-tenant, event-driven, observable, and auditable.** Humans supervise high-risk or ambiguous actions.
+
+Per scoping decisions: **Phase 0 (Foundations) + Phase 1 (Broker load coverage)** are planned at execution detail; **Phases 2–5** are strategic outlines. The spec's §39 recommended stack is adopted as-is.
+
+---
+
+## Adopted Technology Stack (spec §39, treated as decided)
+
+| Layer | Choice |
+|---|---|
+| Frontend | Next.js + React + TypeScript, component library, SSE/WebSocket for realtime, mobile-responsive |
+| Backend | TypeScript, **NestJS** (chosen over Fastify for DI + modular structure that maps cleanly to a modular monolith), OpenAPI |
+| Data | PostgreSQL + PostGIS, Redis, S3-compatible object storage, OpenSearch (deferred until needed), analytics warehouse (deferred) |
+| Workflow | **Temporal** (durable workflows) |
+| Messaging/Events | SQS initially; Kafka/Redpanda only when throughput demands |
+| Voice | Vapi or LiveKit orchestration + Twilio/Telnyx behind a provider abstraction |
+| AI | Multi-provider model gateway (Anthropic + OpenAI), structured-output validation, prompt registry, eval framework |
+| Infra | AWS, ECS Fargate, Docker, Terraform, managed Postgres/Redis/S3 |
+| Observability | OpenTelemetry, Datadog (or equiv), Sentry, centralized logs |
+| Auth | WorkOS/Auth0 for SSO/SAML/OIDC/SCIM |
+| Browser automation | Playwright isolated worker pool + credential vault |
+
+**Architect's note:** Anthropic Claude (latest models) should be the default reasoning model in the gateway given the structured-output, tool-use, and safety-critical nature of the workloads; OpenAI configured as fallback. All model calls go through the gateway — no direct SDK calls from feature code.
+
+---
+
+## Repository & Module Topology
+
+A single deployable **modular monolith** (`apps/api`) plus early-split services where the spec (§40.3) justifies isolation.
+
+```
+relaygrid/
+  apps/
+    api/                 # NestJS modular monolith (core domain + REST)
+    web/                 # Next.js broker/carrier/operator dashboards
+    voice-service/       # separate: voice session orchestration (low-latency, scales independently)
+    workflow-worker/     # separate: Temporal workers
+    doc-processor/       # separate: malware scan, OCR, extraction
+    integration-worker/  # separate: connector polling, webhook ingestion, DLQ
+  packages/
+    domain/              # entities, value objects, state machines, policy rules (pure, unit-tested)
+    contracts/           # shared DTOs, event schemas, OpenAPI types, Zod schemas
+    ai-gateway/          # model routing, structured output, prompt registry, redaction
+    providers/           # telephony / email / sms / maps / compliance abstractions
+    events/              # event bus client, envelope, idempotency helpers
+    db/                  # Prisma/Drizzle schema, migrations, PostGIS helpers
+    observability/       # OTel setup, logging, audit helpers
+  infra/                 # Terraform, ECS task defs, environment config
+```
+
+Core domain modules inside `apps/api` (each a NestJS module with its own service boundary, owning its tables): `identity`, `loads`, `carriers`, `availability`, `matching`, `outreach`, `negotiation`, `booking`, `tracking`, `appointments`, `documents`, `compliance`, `review`, `integrations`, `audit`, `analytics`.
+
+**Boundary rule:** modules communicate via injected service interfaces (in-process) or domain events — never by reaching into another module's tables. This keeps future service extraction (spec §44.1) a refactor, not a rewrite.
+
+---
+
+## Cross-Cutting Foundations (apply to every phase)
+
+These are non-negotiable and must be present from Phase 1 features onward, not retrofitted:
+
+- **Tenant context propagation** — every request, event, workflow, and DB query carries `tenant_id`; enforced via row-level security or mandatory query scoping.
+- **Idempotency** — all state-changing endpoints and Temporal activities accept/enforce idempotency keys (spec §18.4, §26.5).
+- **Audit** — every authz decision, agent action, tool call, and financial/state change writes an immutable audit record (spec §8.6, §18.5, §26.1).
+- **Structured-output-only AI** — every LLM call returns a validated schema (Zod); free-form text is never trusted for transactional facts (spec §26.3, §26.7).
+- **Policy gate before high-risk actions** — booking, rate approval, verification, sending money-adjacent messages pass a deterministic policy check (spec §4.2, §26.5).
+
+---
+
+# Phase 0 — Foundations (detailed)
+
+**Goal:** A production-shaped skeleton on which any feature can be built safely. No end-user freight feature ships here, but every guardrail does.
+
+### 0.1 Repo, tooling, CI/CD
+- Monorepo (pnpm workspaces or Turborepo), TypeScript strict, ESLint/Prettier, commit hooks.
+- CI: typecheck, lint, unit tests, build, container scan, dependency scan (spec §32.3).
+- CD: Terraform-provisioned envs (local via docker-compose; dev/staging/prod on AWS ECS Fargate), automated migrations, blue-green/canary, feature flags, rollback, approval gates (spec §40).
+
+### 0.2 Identity, tenancy & RBAC (spec §8)
+- Integrate WorkOS/Auth0: email+password, magic link, SSO/SAML/OIDC, MFA, service accounts, API keys.
+- Data model: `organizations` (typed per §8.2), `users`, `roles`, `permissions`, `memberships`.
+- RBAC engine with the §8.4 roles and §8.5 fine-grained permissions; a `@RequirePermission` guard in NestJS.
+- Full auth/authz audit capture (§8.6). **Exit gate:** cross-tenant access is provably impossible in tests.
+
+### 0.3 Data core (spec §28)
+- Postgres + PostGIS provisioned; migration framework (Prisma or Drizzle).
+- Define the core entity schema (§28.2) as tables with, per §28.3, documented source-of-truth, owning module, allowed writers, retention, and PII classification.
+- Redis for cache, distributed locks, sessions, rate limits, idempotency keys (§31).
+- S3 buckets with encryption, tenant-prefixed keys, versioning, signed URLs (§22.4).
+
+### 0.4 Event backbone (spec §30)
+- Event envelope (§30.2: id, type, version, tenant, aggregate, timestamps, correlation/causation ids, actor, payload, schema version).
+- SQS-based bus with the outbox pattern for transactional publish; consumer idempotency; DLQ.
+- Register the §30.1 core event catalog in `packages/events`.
+
+### 0.5 Workflow engine (spec §27)
+- Temporal cluster (managed or self-hosted) + `workflow-worker` app.
+- Establish conventions: idempotent activities, versioning, signals for human approval, timeouts, cancellation, retry/backoff.
+- Ship a trivial reference workflow end-to-end to prove durability across worker restarts.
+
+### 0.6 AI model gateway (spec §26.2)
+- `packages/ai-gateway`: multi-provider routing (Anthropic default, OpenAI fallback), cost + latency tracking, rate-limit handling, PII redaction, prompt registry with versioning (§37.4), and **mandatory structured-output validation**.
+- Tool registry scaffolding (§26.4): name, schemas, permissions, risk level, idempotency, timeout, retry, audit policy.
+- Tool-execution control pipeline (§26.5) as a reusable guard.
+
+### 0.7 Provider abstractions (spec §44.4)
+- Interfaces + first adapters for telephony, email, SMS, maps/geocoding, compliance data — each with retry, idempotency, health status, circuit breaker (§25.2, §33.3).
+
+### 0.8 Observability & security baseline
+- OpenTelemetry traces/metrics/logs, Sentry, correlation-id propagation (§35).
+- Secrets manager, no secrets in code, env separation, TLS + encryption at rest (§32).
+- Baseline dashboards + alerting wired (§35.2, §35.3).
+
+**Phase 0 exit criteria:** a hello-world tenant-scoped API call flows through auth → policy → domain service → event → workflow → audit, fully traced, with tests proving tenant isolation and idempotency.
+
+---
+
+# Phase 1 — Broker-Side Load Coverage (detailed, = spec §42 Phase 1)
+
+**Goal:** A broker can create/import a load, the system finds qualified carriers, calls them, extracts structured responses, negotiates within limits, escalates to a human, and books exactly one carrier without double-booking — all audited and recoverable. This directly satisfies the §43 MVP acceptance criteria.
+
+### Epic 1.1 — Broker onboarding & configuration (spec §9)
+- Brokerage profile (§9.1), operational config (§9.2: max rate, min margin, preferred/blocked carriers, approval thresholds), agent config (§9.4: voice, disclosure, max autonomous negotiation amount, business hours).
+- Connect communication channels (§9.3) via provider abstractions.
+- **Modules:** `identity`, `integrations`. **Data:** broker profile, policy, agent-config tables.
+
+### Epic 1.2 — Carrier database (spec §10.1–10.3)
+- Carrier profile, equipment profile, operating profile, contacts, drivers, trucks, trailers.
+- Manual entry + CSV import to start.
+- **Module:** `carriers`.
+
+### Epic 1.3 — Load management (spec §11)
+- Load creation via **manual entry + internal API + CSV** (defer TMS/EDI/load-board to Phase 2).
+- Full §11.2 field model (identity/pickup/delivery/freight/commercial/operational).
+- Load validation (§11.3), lifecycle state machine (§11.4), and versioning (§11.5 — new version, author, source, changed fields, prev/new values, reason).
+- **Module:** `loads`. State machine lives in `packages/domain`, unit-tested exhaustively.
+
+### Epic 1.4 — Truck availability (spec §12)
+- Availability entry via portal + API to start; full field model (§12.2); state machine (§12.3).
+- **Freshness rules (§12.4) are safety-critical:** expiration timestamps, dedup, newest-supersedes, and **no autonomous booking on stale availability** — reconfirmation required beyond tenant-configured age.
+- **Module:** `availability`.
+
+### Epic 1.5 — Matching engine (spec §13)
+- Ten-stage pipeline (§13.1): candidate retrieval → hard-constraint filter → feasibility (PostGIS distance/ETA) → risk → commercial → preference → relationship → rank → explanation → outreach-eligibility.
+- Hard constraints (§13.2) reject definitively; soft signals (§13.3) rank. Tenant-specific weights.
+- Output includes score, rank, rejection reasons, score components, recommended offer, deadhead, ETA, confidence, risk flags (§13.4) — **explanations are mandatory** (§4.7).
+- SLOs (§13.5): candidates < 2s, ranked < 5s.
+- **Module:** `matching`. Deterministic scoring in `packages/domain` (unit-tested); LLM used only for natural-language *explanation* generation via structured output.
+
+### Epic 1.6 — Outreach orchestration (spec §14)
+- Campaign model (§14.1), wave strategy (§14.2), **contact protections (§14.3 — no duplicate/blocked/opted-out/off-hours contact, no simultaneous negotiation for one truck)**, stop conditions (§14.4).
+- Runs as a **Temporal workflow** so waves, retries, and waits are durable.
+- **Module:** `outreach`.
+
+### Epic 1.7 — Outbound voice agent (spec §15)
+- `voice-service`: outbound sourcing/negotiation calls via Vapi/LiveKit + Twilio behind the telephony abstraction.
+- Streaming ASR/TTS, barge-in, VAD, latency targets (§15.5: first response < 1.5s).
+- Conversation flow (§15.4): identify → intent → context → confirm critical details → execute approved tools → summarize → record commitments → follow-up → transfer on low confidence; AI disclosure per config.
+- **Structured call extraction** (§26.3): outcome taxonomy (§15.6), rate/date/entity extraction — all schema-validated; the agent may **never invent** load, rate, appointment, or authority facts (§26.7).
+- **Module/app:** `voice-service` + `ai-gateway` tools.
+
+### Epic 1.8 — Negotiation engine (spec §18)
+- State machine (§18.1) and inputs (§18.2) in `packages/domain`.
+- Rule-based policy controls first (§18.3: opening offer, max autonomous increment, max counters, approval threshold) — LLM proposes, deterministic policy decides.
+- **Concurrency controls (§18.4) are the anti-double-booking core:** transactions, optimistic locking, version numbers, idempotency keys, reservation locks, unique booking constraints.
+- Full negotiation audit (§18.5).
+- **Module:** `negotiation`.
+
+### Epic 1.9 — Human-in-the-loop (spec §24)
+- Escalation triggers (§24.1: rate exceeds authority, low confidence, verification fail, ambiguity, tool failure).
+- **Operator workspace** (§24.2): live call state, transcript, summary, identified caller, load, carrier, availability, negotiation history, risk alerts, suggested response, tool history, transfer/override controls.
+- **Approval queue** (§24.3): rate approval, high-risk booking, autonomous-action override.
+- Implemented as Temporal **signals** (workflow waits for human decision) + realtime UI over SSE/WebSocket.
+- **Module:** `review`; **UI:** `apps/web`.
+
+### Epic 1.10 — Booking & rate confirmation (spec §19)
+- 14-step booking workflow (§19.1) as a Temporal workflow: validate eligibility/availability/load/rate → **temporary reservation** → driver/equipment details → approval-if-required → generate rate confirmation → obtain acceptance → **transactional confirm** → stop outreach → notify → start tracking.
+- Reservation semantics (§19.2: configurable expiration, exclusive mode, auto-release, conflict detection).
+- Rate confirmation document (§19.3) + acceptance methods (§19.4: e-sign, email, SMS link).
+- **Double-booking is prevented by DB unique constraint + reservation lock + version check + idempotency** (spec §45.2). This is the single most important correctness guarantee of the MVP.
+- **Module:** `booking`.
+
+### Epic 1.11 — Cover-load workflow (spec §27.3)
+- The orchestrating Temporal workflow tying 1.5→1.10 together: validate load → generate candidates → outreach wave → await responses → negotiate → reserve → rate confirmation → await acceptance → confirm booking → start tracking. Durable, retryable, cancellable, human-signal-aware.
+
+### Epic 1.12 — Broker dashboard & audit (spec §41.1, §8.6)
+- Dashboard: open/uncovered loads, active outreach, active negotiations, suggested carriers, approvals, agent activity, booking metrics.
+- Conversation inbox (§41.3) for calls: transcript, AI summary, outcome, follow-up.
+- Audit browsing UI over the immutable audit log.
+
+### Phase 1 acceptance (maps 1:1 to spec §43)
+Broker creates/imports a load → system identifies qualified carriers → calls them → extracts structured responses → negotiates within limits → human approves an exception → reserves & books one carrier with **no double-booking** → generates a rate confirmation → **all actions audited** → failed workflows retry safely → operator sees live + historical activity → **tenant data isolated** → critical actions idempotent → platform recovers from provider timeouts.
+
+---
+
+# Phase 2 — TMS & Tracking (outline, = spec §42 Phase 2)
+
+**Goal:** Loads sync with external systems; shipments are tracked to delivery with exception handling.
+- **TMS connector + webhooks** (spec §25): first connector behind the integration framework (OAuth, retry, idempotency, mapping, DLQ, replay, health, integration event log §25.4). Load creation source expands to TMS API / webhook / EDI.
+- **Shipment tracking** (§20): sources (driver GPS, mobile web link, TMS, SMS/voice check calls), lifecycle (§20.2), tracking events (§20.3), exception detection (§20.4) + response (§20.5).
+- **Tracking-exception Temporal workflow** (§27.3): detect → validate → contact driver → contact dispatcher → update ETA → notify broker → reschedule appointment → close/escalate.
+- **Driver check-call voice agent** and **PoD upload** (§22 ingestion via SMS/mobile).
+- **Email agent** (§16) introduced here for tracking updates, PoD, and appointment threads: ingestion, threading, classification (§16.3), automation controls (§16.4: draft/approval/autonomous).
+- Key deliverables: TMS bidirectional sync with source-of-truth + reconciliation (§45.6), shipment timeline UI, exception alerts, PoD capture.
+
+# Phase 3 — Carrier Dispatcher Side (outline, = spec §42 Phase 3)
+
+**Goal:** Carriers self-serve; the platform pushes recommended loads and negotiates the carrier side.
+- Carrier onboarding (§10 full incl. driver profiles §10.4 and preference learning §10.5), **carrier portal + mobile-first UX** (§41.2, §41.4).
+- **SMS/WhatsApp messaging platform** (§17): two-way, opt-out/consent (§17.3), templates, quick replies, tracking/rate-confirmation links, channel handoff.
+- Load recommendations to carriers, SMS/email offers, carrier-initiated negotiation, driver assignment workflows.
+- **Appointment scheduling** (§21) incl. Playwright browser automation (§21.4) for portals without APIs (credential vault, screenshot evidence, human review on uncertainty).
+
+# Phase 4 — Two-Sided Marketplace (outline, = spec §42 Phase 4)
+
+**Goal:** Shared liquidity and higher autonomy with trust controls.
+- Shared match graph across both sides; automated (LLM-assisted, policy-bounded) negotiation and rate recommendation (§18, §36.2); marketplace liquidity controls.
+- **Relationship memory** and lane/carrier intelligence graph (§3.2).
+- **Fraud & compliance** (§23): carrier/driver verification, risk signals, risk score, fraud review cases (§23.5) — with human review (§24) for high-risk actions.
+- **Re-cover automation**: carrier-falloff Temporal workflow (§27.3).
+- Begin AI evaluation harness maturation (§37: offline datasets, online metrics, release gates, prompt management).
+
+# Phase 5 — Enterprise Platform (outline, = spec §42 Phase 5)
+
+**Goal:** Enterprise readiness and scale.
+- SSO/SAML/OIDC hardening, **SCIM** provisioning, advanced RBAC, RingCentral + Microsoft 365 connectors, custom TMS connectors, **EDI**.
+- Advanced audit reporting, multi-region DR (§33.4), enterprise SLAs (§33.1), customer-managed keys (§32.1).
+- Service extraction where scale/isolation now justifies it (spec §44.1); introduce Kafka/Redpanda and OpenSearch/warehouse if throughput/analytics demand (§39.3–39.4).
+- Chaos + load testing at target scale (§34.1, §38.4–38.5).
+
+---
+
+## Testing Strategy (spec §38, applied continuously)
+
+- **Unit** (§38.1): domain rules, rate/negotiation policies, matching math, risk scoring, state transitions, validation — these live in `packages/domain` and must have high coverage; they encode correctness.
+- **Integration** (§38.2): each provider adapter, TMS/telephony/email/SMS connectors, Temporal, DB, object storage, e-sign.
+- **E2E** (§38.3): the §38.3 scenarios, gated per phase — Phase 1 must pass "load creation → booking", "inbound/outbound call → booking", "human transfer".
+- **Load + chaos** (§38.4–38.5): introduced from Phase 2, hardened in Phase 5 against §34.1 scale targets and §33.2 failure modes.
+- **AI evaluation** (§37): offline eval datasets + release gates (accuracy, safety, latency, cost, tool correctness, policy compliance) block any prompt/model change from deploying.
+
+---
+
+## Key Risks & Mitigations (spec §45 — design these in, don't bolt on)
+
+| Risk | Where addressed in this plan |
+|---|---|
+| Hallucinated transactional facts | Phase 0.6 structured-output gateway; tool-only authoritative facts; §26.7 enforcement in every agent epic |
+| Double booking | Phase 1 Epics 1.8/1.10: reservation locks, transactions, unique constraints, version checks, idempotency |
+| Carrier fraud | Phase 4 compliance module; human review from Phase 1 for high-risk |
+| Provider dependency | Phase 0.7 abstractions + circuit breakers + fallback + replayable Temporal workflows |
+| Poor voice quality | Phase 1 multi-provider voice, latency monitoring, human transfer, SMS fallback (Phase 3) |
+| Integration inconsistency | Phase 2 source-of-truth rules, idempotent sync, reconciliation jobs, integration event log |
+| Model regression | Phase 4+ eval datasets, canary, prompt versioning, rollback |
+
+---
+
+## Verification (how to prove each phase works)
+
+Because this is greenfield, verification is built alongside the code, not after:
+
+1. **Phase 0:** `docker-compose up` boots api + web + Temporal + Postgres + Redis + localstack; a scripted smoke test drives the hello-world tenant-scoped request through auth → policy → service → event → workflow → audit and asserts a trace exists, tenant isolation holds, and a replayed request is idempotent.
+2. **Phase 1 (primary MVP proof):** an automated E2E test (Playwright + a simulated/telephony-sandbox call, or a recorded voice fixture) executes the full **cover-load workflow** end-to-end and asserts every §43 acceptance criterion — most importantly, a concurrency test that fires two simultaneous booking attempts for the same truck and proves exactly one succeeds.
+3. **Each later phase:** add its §38.3 E2E scenario to CI as the phase's exit gate (TMS sync + tracking exception for Phase 2; carrier offer→booking for Phase 3; falloff→re-cover + fraud review for Phase 4; SSO/SCIM + multi-region failover for Phase 5).
+4. **Continuous:** OTel traces, Datadog dashboards (§35.2), and the AI eval gates (§37.3) serve as the always-on verification surface once features are live.

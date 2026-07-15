@@ -1,0 +1,53 @@
+/**
+ * RBAC roles (spec §8.4) and fine-grained permissions (spec §8.5).
+ * Demo permissions for the Phase 0 reference flow are included alongside the
+ * real freight permissions so the hello-world path is exercisable end to end.
+ */
+
+export const ROLES = [
+  'org_owner',
+  'administrator',
+  'operations_manager',
+  'carrier_sales',
+  'account_manager',
+  'dispatcher',
+  'driver',
+  'compliance_analyst',
+  'finance_analyst',
+  'read_only',
+  'integration_service',
+  'platform_support',
+  'platform_administrator',
+] as const;
+
+export type Role = (typeof ROLES)[number];
+
+export const PERMISSIONS = [
+  // Freight permissions (spec §8.5)
+  'rates:view',
+  'rates:edit',
+  'rates:approve',
+  'loads:book',
+  'carriers:edit',
+  'documents:view',
+  'integrations:manage',
+  'recordings:view',
+  'data:export',
+  'agent_settings:manage',
+  'users:manage',
+  'fraud:review',
+  'overrides:perform',
+  // Phase 0 reference-flow permissions
+  'ping:create',
+  'ping:read',
+] as const;
+
+export type Permission = (typeof PERMISSIONS)[number];
+
+export function isRole(value: string): value is Role {
+  return (ROLES as readonly string[]).includes(value);
+}
+
+export function isPermission(value: string): value is Permission {
+  return (PERMISSIONS as readonly string[]).includes(value);
+}
