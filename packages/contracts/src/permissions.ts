@@ -58,6 +58,9 @@ export const PERMISSIONS = [
   'messaging:manage',
   'appointments:manage',
   'carrier_portal:read',
+  // Phase 4 permissions (two-sided marketplace)
+  'marketplace:read',
+  'recovery:manage',
   // Phase 0 reference-flow permissions
   'ping:create',
   'ping:read',

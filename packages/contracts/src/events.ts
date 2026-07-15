@@ -60,6 +60,16 @@ export const EVENT_TYPES = [
   'appointment.confirmed',
   'appointment.rescheduled',
   'appointment.review_requested',
+  // Phase 4 events — two-sided marketplace
+  'risk.assessed',
+  'fraud.case_opened',
+  'fraud.case_decided',
+  'relationship.updated',
+  'lane.observed',
+  'marketplace.graph_built',
+  'rate.recommended',
+  'recovery.started',
+  'recovery.rematched',
   // Phase 0 reference-flow event
   'ping.created',
 ] as const;

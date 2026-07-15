@@ -28,4 +28,9 @@ export * from './carrier-preference-service';
 export * from './messaging-service';
 export * from './carrier-recommendation-service';
 export * from './appointment-service';
+// Phase 4 — two-sided marketplace
+export * from './fraud-service';
+export * from './relationship-service';
+export * from './marketplace-service';
+export * from './recovery-service';
 export * from './application';

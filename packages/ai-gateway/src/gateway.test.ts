@@ -14,6 +14,8 @@ function registry(): PromptRegistry {
     purpose: 'test',
     model: 'mock-1',
     temperature: 0,
+    toolSet: [],
+    evaluationScore: 1,
     deployedAt: '2026-01-01T00:00:00.000Z',
     rollbackVersion: null,
   });

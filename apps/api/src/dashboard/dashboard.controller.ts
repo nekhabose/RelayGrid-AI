@@ -33,6 +33,13 @@ const AGENT_ACTIONS = new Set([
   'offer.counter',
   'appointment.schedule',
   'preference.infer',
+  // Phase 4 autonomous activity — two-sided marketplace
+  'fraud.assess',
+  'fraud.decide',
+  'relationship.update',
+  'marketplace.match_graph',
+  'marketplace.rate_recommend',
+  'recovery.recover',
 ]);
 
 /**
@@ -67,6 +74,10 @@ export class DashboardController {
     const exceptions = await this.app.ports.exceptions.list(ctx);
     const openExceptions = exceptions.filter((e) => e.status === 'open' || e.status === 'acknowledged').length;
 
+    // Phase 4 — open fraud review cases (§23.5).
+    const fraudCases = await this.app.ports.fraudCases.list(ctx);
+    const openFraudCases = fraudCases.filter((f) => f.status === 'open' || f.status === 'needs_info').length;
+
     return {
       totalLoads: loads.length,
       openLoads: open.length,
@@ -75,6 +86,7 @@ export class DashboardController {
       pendingApprovals,
       activeShipments,
       openExceptions,
+      openFraudCases,
       loadsByStatus: byStatus,
       uncovered: open.map((l) => ({ id: l.id, reference: l.reference, status: l.status })),
     };

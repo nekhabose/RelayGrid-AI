@@ -15,12 +15,15 @@ import type {
   Carrier,
   CarrierOffer,
   CarrierPreference,
+  CarrierRelationship,
   DocumentRecord,
   Driver,
   EmailMessage,
   ExceptionCase,
+  FraudCase,
   Integration,
   IntegrationCall,
+  LaneStats,
   Load,
   Message,
   Ping,
@@ -61,6 +64,10 @@ import { CarrierPreferenceService } from './carrier-preference-service';
 import { MessagingService } from './messaging-service';
 import { CarrierRecommendationService } from './carrier-recommendation-service';
 import { AppointmentService } from './appointment-service';
+import { FraudService } from './fraud-service';
+import { RelationshipService } from './relationship-service';
+import { MarketplaceService } from './marketplace-service';
+import { RecoveryService } from './recovery-service';
 import type { RequestContext } from '@relaygrid/contracts';
 import type { ServiceDeps } from './service-context';
 
@@ -92,6 +99,10 @@ export interface Application {
   messagingService: MessagingService;
   carrierRecommendationService: CarrierRecommendationService;
   appointmentService: AppointmentService;
+  fraudService: FraudService;
+  relationshipService: RelationshipService;
+  marketplaceService: MarketplaceService;
+  recoveryService: RecoveryService;
   ports: {
     pings: Repository<Ping>;
     loads: MutableRepository<Load>;
@@ -113,6 +124,9 @@ export interface Application {
     messages: MutableRepository<Message>;
     offers: MutableRepository<CarrierOffer>;
     appointments: MutableRepository<Appointment>;
+    fraudCases: MutableRepository<FraudCase>;
+    relationships: MutableRepository<CarrierRelationship>;
+    lanes: MutableRepository<LaneStats>;
     events: EventBus;
     workflows: WorkflowClient;
     audit: AuditSink;
@@ -147,8 +161,13 @@ export interface BuildOptions {
   messages?: MutableRepository<Message>;
   offers?: MutableRepository<CarrierOffer>;
   appointments?: MutableRepository<Appointment>;
+  fraudCases?: MutableRepository<FraudCase>;
+  relationships?: MutableRepository<CarrierRelationship>;
+  lanes?: MutableRepository<LaneStats>;
   /** Auto-start shipment tracking when a booking is confirmed (default true). */
   autoStartTracking?: boolean;
+  /** Build relationship/lane memory from marketplace events (default true). */
+  autoLearnRelationships?: boolean;
   events?: EventBus;
   workflows?: WorkflowClient;
   audit?: AuditSink;
@@ -184,6 +203,9 @@ export function buildApplication(options: BuildOptions = {}): Application {
   const messages = options.messages ?? new InMemoryStore<Message>();
   const offers = options.offers ?? new InMemoryStore<CarrierOffer>();
   const appointments = options.appointments ?? new InMemoryStore<Appointment>();
+  const fraudCases = options.fraudCases ?? new InMemoryStore<FraudCase>();
+  const relationshipsRepo = options.relationships ?? new InMemoryStore<CarrierRelationship>();
+  const lanes = options.lanes ?? new InMemoryStore<LaneStats>();
 
   const base: ServiceDeps = { events, workflows, audit, idempotency, ids, clock, logger };
 
@@ -237,6 +259,24 @@ export function buildApplication(options: BuildOptions = {}): Application {
   });
   const appointmentService = new AppointmentService({ ...base, appointments, reviews: reviewService });
 
+  // Phase 4 services — two-sided marketplace.
+  const fraudService = new FraudService({ ...base, cases: fraudCases });
+  const relationshipService = new RelationshipService({ ...base, relationships: relationshipsRepo, lanes });
+  const marketplaceService = new MarketplaceService({
+    ...base,
+    loads,
+    carriers,
+    availability,
+    relationships: relationshipService,
+  });
+  const recoveryService = new RecoveryService({
+    ...base,
+    loads,
+    bookings,
+    matchingService,
+    reviews: reviewService,
+  });
+
   // Event-driven tracking handoff (spec §19.1 step 14): a confirmed booking starts
   // a shipment. Reconstructs a system context from the event envelope so tracking
   // begins autonomously without an inbound request.
@@ -266,6 +306,76 @@ export function buildApplication(options: BuildOptions = {}): Application {
     });
   }
 
+  // Event-driven relationship memory & lane intelligence (spec §3.2 / Phase 4):
+  // the marketplace graphs grow autonomously from marketplace events. Each
+  // handler reconstructs a system context from the envelope so learning happens
+  // without an inbound request, and failures are isolated by the bus.
+  if (options.autoLearnRelationships !== false) {
+    const systemCtxFor = (event: { tenantId: string; correlationId: string }): RequestContext => ({
+      tenantId: event.tenantId,
+      userId: 'system',
+      roles: ['integration_service'],
+      correlationId: event.correlationId,
+      actorType: 'system',
+    });
+
+    events.subscribe('offer.sent', async (event) => {
+      const payload = event.payload as { carrierId?: string };
+      if (!payload.carrierId) return;
+      try {
+        await relationshipService.recordOutcome(systemCtxFor(event), {
+          carrierId: payload.carrierId,
+          outcome: 'offered',
+        });
+      } catch (err) {
+        logger.error('failed to record offer relationship', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+
+    events.subscribe('booking.confirmed', async (event) => {
+      const payload = event.payload as { loadId?: string; carrierId?: string; rateCents?: number };
+      if (!payload.carrierId) return;
+      const ctx = systemCtxFor(event);
+      try {
+        await relationshipService.recordOutcome(ctx, { carrierId: payload.carrierId, outcome: 'accepted' });
+        await relationshipService.recordOutcome(ctx, { carrierId: payload.carrierId, outcome: 'booked' });
+        // Feed the lane rate model from the booked load's lane.
+        if (payload.loadId && payload.rateCents) {
+          const load = await loads.findById(ctx, payload.loadId);
+          if (load) {
+            await relationshipService.recordRate(ctx, {
+              originState: load.pickup.state,
+              destState: load.delivery.state,
+              equipment: load.equipment,
+              rateCents: payload.rateCents,
+            });
+          }
+        }
+      } catch (err) {
+        logger.error('failed to learn from booking', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+
+    events.subscribe('carrier.fell_off', async (event) => {
+      const payload = event.payload as { carrierId?: string | null };
+      if (!payload.carrierId) return;
+      try {
+        await relationshipService.recordOutcome(systemCtxFor(event), {
+          carrierId: payload.carrierId,
+          outcome: 'fell_off',
+        });
+      } catch (err) {
+        logger.error('failed to record falloff relationship', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+  }
+
   return {
     pingService,
     loadService,
@@ -288,6 +398,10 @@ export function buildApplication(options: BuildOptions = {}): Application {
     messagingService,
     carrierRecommendationService,
     appointmentService,
+    fraudService,
+    relationshipService,
+    marketplaceService,
+    recoveryService,
     ports: {
       pings,
       loads,
@@ -309,6 +423,9 @@ export function buildApplication(options: BuildOptions = {}): Application {
       messages,
       offers,
       appointments,
+      fraudCases,
+      relationships: relationshipsRepo,
+      lanes,
       events,
       workflows,
       audit,

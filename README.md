@@ -1,12 +1,13 @@
 # RelayGrid AI
 
 AI-native freight operations and marketplace platform. This repository implements
-the backend correctness core of four phases:
+the backend correctness core of five phases:
 
 - **Phase 0 — Foundations:** the production-shaped, multi-tenant skeleton with every cross-cutting guardrail.
 - **Phase 1 — Broker-side load coverage:** loads, carriers, availability + freshness, matching, negotiation, and the **double-booking-safe** booking + cover-load workflow.
 - **Phase 2 — TMS & tracking:** the **integration platform + TMS connector** (idempotent webhook sync + reconciliation), **shipment tracking** (lifecycle + deterministic exception handling), **document/PoD capture**, and the **email agent** — plus the tracking-exception Temporal workflow.
 - **Phase 3 — Carrier dispatcher side:** **driver profiles + assignment gate**, **carrier preference learning**, the **SMS/WhatsApp messaging platform** (consent/opt-out/quiet-hours), **carrier-facing load recommendations + offers + carrier-initiated negotiation**, **appointment scheduling** (with the uncertain-automation → human-review guardrail), and the carrier dashboard read surface.
+- **Phase 4 — Two-sided marketplace:** **fraud & compliance** (deterministic verification + nine-component risk score + human-decided review cases), **relationship memory + lane intelligence** grown autonomously from marketplace events, the **shared match graph**, **data-derived rate recommendation clamped to authority**, **marketplace liquidity controls**, **carrier-falloff re-cover automation**, and the start of the **AI evaluation harness** (offline datasets, online metrics, release gates, eval-gated prompt promotion).
 
 See [`plan.md`](./plan.md) for the full phased roadmap and per-epic status, and
 [`RelayGrid_AI_Product_and_Architecture_Requirements.md`](./RelayGrid_AI_Product_and_Architecture_Requirements.md)
@@ -31,10 +32,10 @@ packages/
                   shipment tracking + exceptions, integrations + TMS mapping/reconciliation, documents, email,
                   drivers + preference learning, messaging, carrier recommendations/offers, appointments
   events/         event envelope builder, in-memory bus, idempotency store, transactional outbox
-  ai-gateway/     model routing + fallback, structured-output validation, prompt registry, redaction
+  ai-gateway/     model routing + fallback, structured-output validation, prompt registry, redaction, eval harness
   providers/      telephony/email/SMS/maps/compliance interfaces, circuit breaker, no-op adapters
   db/             Drizzle schema, Postgres RLS migrations (incl. double-booking unique index), repository
-  app-core/       in-memory adapters, authorization, and the Phase 1–3 services + orchestrator
+  app-core/       in-memory adapters, authorization, and the Phase 1–4 services + orchestrator
 apps/
   api/            NestJS HTTP layer: /v1/{loads,carriers,availability,bookings,dashboard,config,reviews,
                   integrations,shipments,documents,emails,drivers,carrier-preferences,messages,offers,appointments}
@@ -235,18 +236,78 @@ curl -s -X POST http://localhost:3000/v1/ping \
 | Carrier dashboard / mobile UX read surface (§41.2) | `GET /v1/dashboard/carrier` |
 | No invented transactional facts across messaging/offers (§26.7) | consent/opt-out/money-adjacent gating + carrier negotiation policy; proven in unit + smoke tests |
 
-Run the whole flow: `pnpm test` (252 tests) and, against a running API,
-`pnpm smoke` (88 HTTP checks incl. the double-booking `409`, idempotent TMS webhook
+## Phase 4 — two-sided marketplace
+
+Shared liquidity and higher autonomy with trust controls. Same architecture as
+Phases 1–3 — pure domain logic + guarded services + `/v1/*` surface — with five
+backend cores:
+
+- **Fraud & compliance (§23).** `verifyCarrier` runs the §23.1 checks (MC/USDOT/
+  authority/insurance/safety + contact/address/email-domain/phone/bank-change/
+  factoring), splitting critical from non-critical failures. `assessCarrierRisk`
+  computes the **nine-component §23.4 risk score** (identity, authority, insurance,
+  contact-change, device, location, behavioral, historical, transaction) —
+  deterministic and monotonic. Any recommendation other than `proceed` opens a
+  **§23.5 review case a human decides** (`clear`/`block`/`request_info`) under an
+  optimistic lock; a failed *critical* check forces `block`. Assessing needs
+  `carriers:read`; deciding needs `fraud:review`.
+- **Relationship memory & lane intelligence (§3.2).** A per-carrier interaction
+  graph (offers, acceptances, bookings, falloffs, deliveries → acceptance/falloff/
+  on-time/repeat rates, §36.1) and a per-lane booked-rate model (mean/median/p25/p75
+  over a bounded reservoir). Both are grown **autonomously** — the composition root
+  subscribes the service to `offer.sent`, `booking.confirmed`, and `carrier.fell_off`
+  — and are fully deterministic; no model rewrites the memory.
+- **Shared match graph, rate recommendation & liquidity (§18/§36.2).**
+  `buildMatchGraph` scores every load↔truck edge **once, with the reused Phase 1
+  matching scorer**, so a pair ranks identically on both sides. `recommendRate`
+  derives a number from the lane's booked-rate median and **clamps it to the load's
+  own authority** — never model-invented (§26.7). `assessLiquidity` reads supply vs.
+  demand and **disables autonomous rate concessions when capacity is tight** — a
+  marketplace trust control.
+- **Re-cover automation (§27.3).** When a committed carrier falls off,
+  `RecoveryService.recover` marks the falloff (load → `requires_review` → `sourcing`),
+  releases the fallen truck's reservation, restarts matching, and **escalates to a
+  human review when no replacement capacity exists** rather than leaving the load
+  silently uncovered. It starts the durable `recoverLoadWorkflow` (mark → release →
+  notify → recalc feasibility → rematch → contact replacements → update shipper).
+- **AI evaluation harness (§37).** `packages/ai-gateway/evaluation.ts` adds offline
+  datasets over the ten-task taxonomy (`runEval`), an online-signal accumulator
+  (correction/transfer/hallucination/policy/abandonment rates), and **release gates**
+  that block a deploy on any breached dimension incl. regression. `PromptRegistry`
+  now **promotes a prompt version only behind that gate**, pinning a rollback target.
+
+A tenant-scoped `/v1/marketplace/*`, `/v1/fraud/*`, `/v1/relationships/*`, and
+`/v1/recovery/falloff` expose these; `GET /v1/dashboard` now reports open fraud
+cases and the agent-activity feed includes the Phase 4 autonomous actions.
+
+## How Phase 4 satisfies the §42 Phase 4 goals
+
+| Goal | Where |
+|---|---|
+| Shared match graph across both sides | `packages/domain/marketplace.ts` `buildMatchGraph` (reuses the matching scorer) + `MarketplaceService.matchGraph`; `marketplace.test.ts` (domain + app-core) |
+| Automated negotiation + rate recommendation (§18/§36.2) | `recommendRate` (lane-history median clamped to authority) + reused `decideCounter`; `marketplace.test.ts` |
+| Marketplace liquidity controls | `assessLiquidity` (tight supply disables autonomy); `marketplace.test.ts` |
+| Relationship memory + lane/carrier intelligence graph (§3.2) | `packages/domain/relationship.ts` + `RelationshipService` (event-driven); `relationship.test.ts`, `marketplace.test.ts` |
+| Fraud & compliance: verification, risk signals, risk score, review cases (§23) | `packages/domain/fraud.ts` + `FraudService`; `fraud.test.ts`, `marketplace.test.ts` |
+| Re-cover automation: carrier-falloff workflow (§27.3) | `RecoveryService` + `recoverLoadWorkflow`; `marketplace.test.ts` |
+| AI evaluation harness maturation (§37) | `packages/ai-gateway/evaluation.ts` + eval-gated `PromptRegistry.promote`/`rollback`; `evaluation.test.ts` |
+| No invented transactional facts (§26.7) | rate recs derived-and-clamped, risk scores deterministic, memory event-derived; proven in unit + smoke tests |
+
+Run the whole flow: `pnpm test` (292 tests) and, against a running API,
+`pnpm smoke` (107 HTTP checks incl. the double-booking `409`, idempotent TMS webhook
 sync + reconciliation, shipment exception detect/resolve, PoD → `pod_received`, the
 driver-assignment safety gate, SMS opt-out block + money-adjacent hold, carrier offer
-accept-vs-escalate, and the uncertain-portal appointment → human review).
+accept-vs-escalate, the uncertain-portal appointment → human review, plus the Phase 4
+fraud-case open→decide→409 flow, autonomously-built carrier + lane memory, shared
+match graph, lane-history rate recommendation, liquidity read, and carrier-falloff
+re-cover).
 
-## Next: Phases 4–5 — marketplace & enterprise
+## Next: Phase 5 — enterprise platform
 
-The two-sided marketplace (shared match graph, automated negotiation, relationship
-memory, fraud scoring, re-cover automation) and the enterprise platform (SSO/SCIM,
-EDI, advanced RBAC, multi-region DR). Plus the deferred UI/infrastructure surfaces
-from Phases 1–3: the `apps/web` dashboards/timeline/inbox + mobile-first carrier
-portal, live telephony `voice-service` and SMS/WhatsApp providers, real IMAP/OAuth
-mail + object storage, Playwright browser-automation workers + credential vault, and
-durable execution against a Temporal cluster.
+The enterprise platform (SSO/SCIM, EDI, advanced RBAC, RingCentral + Microsoft 365
+connectors, multi-region DR, enterprise SLAs). Plus the deferred UI/infrastructure
+surfaces from Phases 1–4: the `apps/web` dashboards/timeline/inbox + mobile-first
+carrier portal + marketplace/fraud-case UI, live telephony `voice-service` and
+SMS/WhatsApp providers, real IMAP/OAuth mail + object storage, live identity/insurance/
+authority verification feeds, Playwright browser-automation workers + credential vault,
+and durable execution against a Temporal cluster.

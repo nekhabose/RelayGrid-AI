@@ -23,6 +23,10 @@ import { CarrierPreferencesController } from './carrier-preferences/carrier-pref
 import { MessagingController } from './messaging/messaging.controller';
 import { OffersController } from './offers/offers.controller';
 import { AppointmentsController } from './appointments/appointments.controller';
+import { FraudController } from './fraud/fraud.controller';
+import { RelationshipsController } from './relationships/relationships.controller';
+import { MarketplaceController } from './marketplace/marketplace.controller';
+import { RecoveryController } from './recovery/recovery.controller';
 
 @Module({})
 export class AppModule {
@@ -48,6 +52,10 @@ export class AppModule {
         MessagingController,
         OffersController,
         AppointmentsController,
+        FraudController,
+        RelationshipsController,
+        MarketplaceController,
+        RecoveryController,
         DashboardController,
       ],
       providers: [

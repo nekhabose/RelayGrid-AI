@@ -24,6 +24,10 @@ const FREIGHT_OPS: Permission[] = [
   'drivers:manage',
   'appointments:manage',
   'carrier_portal:read',
+  // Phase 4 — two-sided marketplace: read the match graph / rate recs / liquidity
+  // and drive carrier-falloff re-cover.
+  'marketplace:read',
+  'recovery:manage',
 ];
 
 const GRANTS: Record<Role, Permission[]> = {
@@ -104,6 +108,7 @@ const GRANTS: Record<Role, Permission[]> = {
     'email:manage',
     'messaging:manage',
     'carrier_portal:read',
+    'marketplace:read',
     'ping:read',
   ],
   dispatcher: [
@@ -124,7 +129,7 @@ const GRANTS: Record<Role, Permission[]> = {
     'ping:read',
   ],
   finance_analyst: ['rates:view', 'data:export', 'loads:read', 'bookings:read', 'ping:read'],
-  read_only: ['rates:view', 'documents:view', 'loads:read', 'carriers:read', 'bookings:read', 'carrier_portal:read', 'ping:read'],
+  read_only: ['rates:view', 'documents:view', 'loads:read', 'carriers:read', 'bookings:read', 'carrier_portal:read', 'marketplace:read', 'ping:read'],
   integration_service: [
     'loads:create',
     'loads:read',

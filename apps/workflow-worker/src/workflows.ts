@@ -1,6 +1,11 @@
 import { proxyActivities, defineSignal, setHandler, condition } from '@temporalio/workflow';
 import type * as activities from './activities';
-import type { AppointmentSchedulingInput, CoverLoadInput, TrackingExceptionInput } from './activities';
+import type {
+  AppointmentSchedulingInput,
+  CoverLoadInput,
+  RecoverLoadInput,
+  TrackingExceptionInput,
+} from './activities';
 
 /**
  * Activity proxy with a retry policy. All external work goes through activities
@@ -23,6 +28,13 @@ const {
   submitAppointmentRequest,
   attemptScheduling,
   raiseAppointmentReview,
+  markFalloff,
+  releaseFalloffReservation,
+  notifyBrokerFalloff,
+  recalcPickupFeasibility,
+  restartMatching,
+  contactReplacements,
+  updateShipper,
 } = proxyActivities<typeof activities>({
   startToCloseTimeout: '30 seconds',
   retry: { maximumAttempts: 5, initialInterval: '1 second', backoffCoefficient: 2 },
@@ -163,4 +175,35 @@ export async function appointmentSchedulingWorkflow(
     return { appointmentId: input.appointmentId, status: 'requires_human_review', reviewId: review.reviewId };
   }
   return { appointmentId: input.appointmentId, status: attempt.outcome, reviewId: null };
+}
+
+export interface RecoverLoadResult {
+  loadId: string;
+  status: 'rematching' | 'escalated';
+  replacementCandidates: number;
+}
+
+/**
+ * The carrier-falloff re-cover workflow (spec §27.3 / plan Phase 4): mark falloff →
+ * release reservation → notify broker → recalculate pickup feasibility → restart
+ * matching → contact replacement candidates → update shipper. Durable and
+ * retryable: each step is an idempotent activity, and a load with no replacement
+ * capacity escalates to a human rather than being silently left uncovered.
+ */
+export async function recoverLoadWorkflow(
+  input: RecoverLoadInput & { availabilityId?: string },
+): Promise<RecoverLoadResult> {
+  await markFalloff(input);
+  await releaseFalloffReservation(input);
+  await notifyBrokerFalloff(input);
+  await recalcPickupFeasibility(input);
+
+  const { replacementCandidates } = await restartMatching(input);
+  if (replacementCandidates === 0) {
+    return { loadId: input.loadId, status: 'escalated', replacementCandidates: 0 };
+  }
+
+  await contactReplacements(input);
+  await updateShipper(input);
+  return { loadId: input.loadId, status: 'rematching', replacementCandidates };
 }

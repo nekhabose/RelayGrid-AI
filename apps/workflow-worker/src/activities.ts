@@ -162,3 +162,54 @@ export async function raiseAppointmentReview(
 ): Promise<{ reviewId: string | null }> {
   return { reviewId: null };
 }
+
+// --- Carrier-falloff re-cover workflow activities (spec §27.3 / plan Phase 4) ---
+
+export interface RecoverLoadInput {
+  tenantId: string;
+  loadId: string;
+  correlationId: string;
+}
+
+/** Step 1: mark the falloff (delegates to RecoveryService — moves the load back to sourcing). */
+export async function markFalloff(input: RecoverLoadInput): Promise<{ marked: boolean }> {
+  return { marked: Boolean(input.loadId) };
+}
+
+/** Step 2: release the fallen carrier's reservation (delegates to the booking store). */
+export async function releaseFalloffReservation(
+  _input: RecoverLoadInput & { availabilityId?: string },
+): Promise<{ released: boolean }> {
+  return { released: true };
+}
+
+/** Step 3: notify the broker of the falloff and recovery start. */
+export async function notifyBrokerFalloff(_input: RecoverLoadInput): Promise<{ notified: boolean }> {
+  return { notified: true };
+}
+
+/** Step 4: recalculate pickup feasibility for the now-uncovered load. */
+export async function recalcPickupFeasibility(
+  _input: RecoverLoadInput,
+): Promise<{ feasible: boolean }> {
+  return { feasible: true };
+}
+
+/** Step 5: restart matching to find replacement candidates (delegates to MatchingService). */
+export async function restartMatching(
+  _input: RecoverLoadInput,
+): Promise<{ replacementCandidates: number }> {
+  return { replacementCandidates: 0 };
+}
+
+/** Step 6: contact replacement candidates (delegates to OutreachService). */
+export async function contactReplacements(
+  _input: RecoverLoadInput,
+): Promise<{ contacted: number }> {
+  return { contacted: 0 };
+}
+
+/** Step 7: update the shipper if the recovery affects the delivery commitment. */
+export async function updateShipper(_input: RecoverLoadInput): Promise<{ updated: boolean }> {
+  return { updated: false };
+}

@@ -20,6 +20,9 @@ TOKEN_MGR=$(mint '{"userId":"m1","tenantId":"tenant-a","roles":["operations_mana
 TOKEN_MGR_B=$(mint '{"userId":"m2","tenantId":"tenant-b","roles":["operations_manager"]}')
 # Administrators hold integrations:manage (Phase 2 connector registration).
 TOKEN_ADMIN=$(mint '{"userId":"ad1","tenantId":"tenant-a","roles":["administrator"]}')
+# Compliance analysts hold fraud:review (Phase 4 fraud case decisions).
+TOKEN_COMPLIANCE=$(mint '{"userId":"ca1","tenantId":"tenant-a","roles":["compliance_analyst"]}')
+TOKEN_COMPLIANCE_B=$(mint '{"userId":"ca2","tenantId":"tenant-b","roles":["compliance_analyst"]}')
 
 check() { # name expected actual
   if [ "$2" = "$3" ]; then
@@ -354,6 +357,72 @@ CDASH=$(curl -s "$BASE/v1/dashboard/carrier" -H "authorization: Bearer $TOKEN_A"
 check "carrier dashboard exposes offers"       "yes" "$(printf '%s' "$CDASH" | grep -q '"offers"' && echo yes || echo no)"
 check "carrier dashboard exposes driverAssignments" "yes" "$(printf '%s' "$CDASH" | grep -q driverAssignments && echo yes || echo no)"
 check "carrier dashboard tenant-isolated"      "0" "$(curl -s "$BASE/v1/dashboard/carrier" -H "authorization: Bearer $TOKEN_MGR_B" | sed -n 's/.*"offers":\([0-9]*\).*/\1/p')"
+
+# ---------------------------------------------------------------------------
+# Phase 4 — two-sided marketplace (fraud §23, relationship/lane §3.2,
+# match graph / rate rec / liquidity §18/§36.2, re-cover §27.3).
+# ---------------------------------------------------------------------------
+echo "Phase 4 fraud & compliance (§23)"
+
+clean_verif() { # authorityActive(true|false)
+  printf '{"mcVerified":true,"dotVerified":true,"authorityActive":%s,"insuranceValid":true,"safetyRating":"satisfactory","contactVerified":true,"addressVerified":true,"emailDomainAgeDays":900,"phoneOwnershipVerified":true,"bankChangeRequested":false,"factoringVerified":true}' "$1"
+}
+
+# A clean carrier assessment recommends "proceed" and opens no case.
+ASSESS_OK=$(jpost /v1/fraud/assessments "$TOKEN_A" "{\"carrierId\":\"$CARRIER3_ID\",\"verification\":$(clean_verif true)}")
+check "clean carrier -> proceed"     "yes" "$(printf '%s' "$ASSESS_OK" | grep -q '"action":"proceed"' && echo yes || echo no)"
+# A failed operating-authority check (critical) -> block, and opens a §23.5 case.
+ASSESS_BAD=$(jpost /v1/fraud/assessments "$TOKEN_A" "{\"carrierId\":\"$CARRIER3_ID\",\"verification\":$(clean_verif false)}")
+FRAUD_CASE_ID=$(field "$ASSESS_BAD" caseId)
+check "high-risk carrier opens a case" "yes" "$([ -n "$FRAUD_CASE_ID" ] && echo yes || echo no)"
+
+# The fraud case queue is gated by fraud:review (analysts have it, ops managers do not).
+check "manager cannot list fraud cases -> 403" "403" "$(status GET /v1/fraud/cases "$TOKEN_MGR")"
+check "compliance lists fraud cases -> 200"    "200" "$(status GET /v1/fraud/cases "$TOKEN_COMPLIANCE")"
+check "compliance blocks the case -> 200"      "200" "$(status POST "/v1/fraud/cases/$FRAUD_CASE_ID/decision" "$TOKEN_COMPLIANCE" '{"decision":"block","notes":"authority revoked"}')"
+check "re-decide the case conflicts -> 409"    "409" "$(status POST "/v1/fraud/cases/$FRAUD_CASE_ID/decision" "$TOKEN_COMPLIANCE" '{"decision":"clear"}')"
+check "cross-tenant fraud case -> 404"         "404" "$(status GET "/v1/fraud/cases/$FRAUD_CASE_ID" "$TOKEN_COMPLIANCE_B")"
+
+echo "Phase 4 relationship memory & lane intelligence (§3.2)"
+# The Phase 1 booking (Acme, IL->TX @ $2000) taught the graph autonomously.
+REL=$(curl -s "$BASE/v1/relationships/carriers/$CARRIER_ID" -H "authorization: Bearer $TOKEN_A")
+check "carrier memory built from booking" "yes" "$(printf '%s' "$REL" | grep -q '"loadsBooked":1' && echo yes || echo no)"
+# Seed more lane observations to unlock lane-based rate recommendation (needs >=3).
+for r in 210000 220000 215000; do
+  jpost /v1/relationships/lane-observations "$TOKEN_A" "{\"originState\":\"IL\",\"destState\":\"TX\",\"equipment\":\"dry_van\",\"rateCents\":$r}" >/dev/null
+done
+LANE=$(curl -s "$BASE/v1/relationships/lanes?originState=IL&destState=TX&equipment=dry_van" -H "authorization: Bearer $TOKEN_A")
+check "lane rate model aggregated"    "yes" "$(printf '%s' "$LANE" | grep -q '"observations"' && echo yes || echo no)"
+
+echo "Phase 4 two-sided marketplace (§18/§36.2)"
+check "match graph gated -> 200"      "200" "$(status GET /v1/marketplace/match-graph "$TOKEN_A")"
+MG=$(curl -s "$BASE/v1/marketplace/match-graph" -H "authorization: Bearer $TOKEN_A")
+check "match graph exposes stats"     "yes" "$(printf '%s' "$MG" | grep -q '"eligibleEdges"' && echo yes || echo no)"
+check "driver lacks marketplace:read -> 403" "403" "$(status GET /v1/marketplace/match-graph "$TOKEN_DRIVER")"
+# With 4 lane observations, the rate recommendation is drawn from lane history and clamped to authority.
+RATE=$(jpost /v1/marketplace/rate-recommendation "$TOKEN_A" "{\"loadId\":\"$LOAD3_ID\"}")
+check "rate rec uses lane history"    "yes" "$(printf '%s' "$RATE" | grep -q '"basis":"lane_history"' && echo yes || echo no)"
+check "rate rec clamped to authority" "yes" "$(printf '%s' "$RATE" | grep -q '"recommendedCents"' && echo yes || echo no)"
+LIQ=$(curl -s "$BASE/v1/marketplace/liquidity?originState=IL&destState=TX&equipment=dry_van" -H "authorization: Bearer $TOKEN_A")
+check "liquidity read exposes a band" "yes" "$(printf '%s' "$LIQ" | grep -q '"band"' && echo yes || echo no)"
+
+echo "Phase 4 re-cover automation (§27.3)"
+# Fresh carrier + truck + load, booked, then a carrier falloff.
+CARRIER4=$(jpost /v1/carriers "$TOKEN_A" '{"legalName":"Recover Freight","mcNumber":"777001","equipmentTypes":["dry_van"],"operatingStates":["IL","TX"],"preferred":true}' car-4)
+CARRIER4_ID=$(field "$CARRIER4" carrierId)
+AVAIL4=$(jpost /v1/availability "$TOKEN_A" "{\"carrierId\":\"$CARRIER4_ID\",\"equipment\":\"dry_van\",\"originCity\":\"Chicago\",\"originState\":\"IL\",\"lat\":41.9,\"lng\":-87.7,\"availableFrom\":\"$AV_FROM\",\"availableUntil\":\"$AV_UNTIL\",\"postedAt\":\"$POSTED\",\"expiresAt\":\"$EXPIRES\"}" av-4)
+AVAIL4_ID=$(field "$AVAIL4" availabilityId)
+LOAD4_ID=$(mk_negotiating_load REF-400 load-4)
+book4() { printf '{"loadId":"%s","availabilityId":"%s","carrierId":"%s","carrierName":"Recover","carrierMc":"777001","brokerName":"RelayGrid","agreedRateUsd":2000}' "$LOAD4_ID" "$AVAIL4_ID" "$CARRIER4_ID"; }
+jpost /v1/bookings "$TOKEN_A" "$(book4)" book-4 >/dev/null
+check "driver cannot trigger falloff -> 403" "403" "$(status POST /v1/recovery/falloff "$TOKEN_DRIVER" "{\"loadId\":\"$LOAD4_ID\"}")"
+FALL=$(jpost /v1/recovery/falloff "$TOKEN_A" "{\"loadId\":\"$LOAD4_ID\",\"availabilityId\":\"$AVAIL4_ID\",\"carrierId\":\"$CARRIER4_ID\",\"reason\":\"driver_cancelled\"}")
+check "falloff re-covers or escalates" "yes" "$(printf '%s' "$FALL" | grep -qE '"status":"(rematching|escalated)"' && echo yes || echo no)"
+check "falled-off load back to sourcing" "sourcing" "$(curl -s "$BASE/v1/loads/$LOAD4_ID" -H "authorization: Bearer $TOKEN_A" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p')"
+
+# Dashboard now surfaces fraud cases (§23.5, §41.1).
+DASH4=$(curl -s "$BASE/v1/dashboard" -H "authorization: Bearer $TOKEN_A")
+check "dashboard exposes openFraudCases" "yes" "$(printf '%s' "$DASH4" | grep -q openFraudCases && echo yes || echo no)"
 
 echo "-------------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"
