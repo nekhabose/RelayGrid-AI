@@ -24,11 +24,17 @@ import {
 } from '@relaygrid/domain';
 import { buildEnvelope } from '@relaygrid/events';
 import { withSpan } from '@relaygrid/observability';
+import { CircuitBreaker, type SmsProvider, type WhatsAppProvider } from '@relaygrid/providers';
 import { authorize } from './authorize';
 import { audit, type ServiceDeps } from './service-context';
 
 export interface MessagingServiceDeps extends ServiceDeps {
   messages: MutableRepository<Message>;
+  /** Real SMS/WhatsApp delivery (Workstream G2.3). Absent ⇒ record-only. */
+  sms?: SmsProvider;
+  whatsApp?: WhatsAppProvider;
+  /** The sending address (short code / WhatsApp business number). */
+  messagingFrom?: string;
 }
 
 export interface IngestMessageInput {
@@ -72,7 +78,33 @@ const DEFAULT_CONFIG: MessagingPolicyConfig = {
  * composition root; this service produces the decision and durable record.
  */
 export class MessagingService {
+  private readonly breaker = new CircuitBreaker();
   constructor(private readonly deps: MessagingServiceDeps) {}
+
+  /**
+   * Deliver an approved message through the real provider (Workstream G2.3),
+   * circuit-broken so a struggling vendor fast-fails. Returns the provider
+   * message id, or null when no provider is wired (record-only) or the send
+   * failed — a failed send never throws out of the compose path; the durable
+   * record already exists and a delivery receipt reconciles final status.
+   */
+  private async deliver(channel: MessageChannel, to: string, body: string, correlationId: string): Promise<string | null> {
+    const provider = channel === 'whatsapp' ? this.deps.whatsApp : this.deps.sms;
+    if (!provider || !this.deps.messagingFrom) return null;
+    try {
+      const { messageId } = await this.breaker.execute(() =>
+        provider.send({ to, from: this.deps.messagingFrom as string, body, correlationId }),
+      );
+      return messageId;
+    } catch (err) {
+      this.deps.logger.error('message provider send failed', {
+        channel,
+        provider: provider.name,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    }
+  }
 
   async ingest(ctx: RequestContext, input: IngestMessageInput): Promise<Message> {
     return withSpan('MessagingService.ingest', async () => {
@@ -162,14 +194,16 @@ export class MessagingService {
       const message = applyMessageDecision(draft, decision, this.deps.clock.now().toISOString());
       await this.deps.messages.insert(ctx, message);
 
+      let providerMessageId: string | null = null;
       if (decision.action === 'send') {
+        providerMessageId = await this.deliver(channel, input.contactAddress, input.body, ctx.correlationId);
         await this.deps.events.publish(
           buildEnvelope(this.deps.ids, this.deps.clock, {
             ctx,
             type: 'message.sent',
             aggregateId: message.id,
             aggregateType: 'message',
-            payload: { threadId: message.threadId, channel: message.channel },
+            payload: { threadId: message.threadId, channel: message.channel, providerMessageId },
           }),
         );
       }
@@ -198,13 +232,19 @@ export class MessagingService {
     const updated = applyMessageDecision(current, decision, this.deps.clock.now().toISOString());
     await this.deps.messages.update(ctx, updated, current.version);
     if (send) {
+      const providerMessageId = await this.deliver(
+        updated.channel,
+        updated.contactAddress,
+        updated.body,
+        ctx.correlationId,
+      );
       await this.deps.events.publish(
         buildEnvelope(this.deps.ids, this.deps.clock, {
           ctx,
           type: 'message.sent',
           aggregateId: updated.id,
           aggregateType: 'message',
-          payload: { threadId: updated.threadId, approvedBy: ctx.userId },
+          payload: { threadId: updated.threadId, approvedBy: ctx.userId, providerMessageId },
         }),
       );
     }

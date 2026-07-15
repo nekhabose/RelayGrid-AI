@@ -1,4 +1,4 @@
-import { buildApplication, type Application, type BuildOptions } from '@relaygrid/app-core';
+import { buildApplication, buildProvidersFromEnv, type Application, type BuildOptions } from '@relaygrid/app-core';
 import { createLogger } from '@relaygrid/observability';
 import {
   buildPgRepositories,
@@ -46,6 +46,10 @@ export async function composeApplication(config: ApiConfig): Promise<Application
     ports.workflows = new TemporalWorkflowClient(client, TASK_QUEUE, logger);
     logger.info('using temporal workflow backend (durable execution)', { address, namespace });
   }
+
+  // External providers + the AI layer (Phase G2). Wires the real vendor adapters
+  // that are configured; everything else stays on its safe default.
+  Object.assign(ports, buildProvidersFromEnv(process.env, logger));
 
   return buildApplication({ logger, ...ports });
 }

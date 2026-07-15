@@ -12,13 +12,22 @@ import {
 } from '@relaygrid/domain';
 import { buildEnvelope } from '@relaygrid/events';
 import { withSpan } from '@relaygrid/observability';
+import type { ModelGateway } from '@relaygrid/ai-gateway';
 import { authorize } from './authorize';
+import { buildMatchExplainer } from './ai-seams';
 import { audit, type ServiceDeps } from './service-context';
 
 export interface MatchingServiceDeps extends ServiceDeps {
   loads: MutableRepository<Load>;
   carriers: MutableRepository<Carrier>;
   availability: MutableRepository<TruckAvailability>;
+  /**
+   * Optional model gateway (Workstream G2.1). When wired, eligible matches get a
+   * one-sentence natural-language explanation (spec §4.7). Matching itself stays
+   * fully deterministic — the model never affects eligibility or rank, and a
+   * model outage is swallowed (explanations are advisory).
+   */
+  ai?: ModelGateway;
 }
 
 export interface MatchingOptions {
@@ -69,10 +78,14 @@ export class MatchingService {
       };
       const results = rankMatches(load, candidates, matchCtx);
 
-      if (options.explain) {
+      // Wire the AI explainer (§4.7): an explicit per-call explainer wins; else
+      // the composition-root gateway, if present. Deterministic ranking is done.
+      const explain =
+        options.explain ?? (this.deps.ai ? buildMatchExplainer(this.deps.ai, ctx.tenantId) : undefined);
+      if (explain) {
         for (const result of results.filter((r) => r.eligible)) {
           try {
-            result.explanationInputs.explanation = await options.explain(result.explanationInputs);
+            result.explanationInputs.explanation = await explain(result.explanationInputs);
           } catch {
             // Explanation is advisory; never block matching on the model.
           }

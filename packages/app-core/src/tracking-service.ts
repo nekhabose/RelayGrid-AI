@@ -24,6 +24,7 @@ import {
 import type { GeoPoint } from '@relaygrid/domain';
 import { buildEnvelope } from '@relaygrid/events';
 import { withSpan } from '@relaygrid/observability';
+import { CircuitBreaker, type TelematicsProvider } from '@relaygrid/providers';
 import { authorize } from './authorize';
 import { audit, type ServiceDeps } from './service-context';
 
@@ -31,6 +32,8 @@ export interface TrackingServiceDeps extends ServiceDeps {
   shipments: MutableRepository<Shipment>;
   trackingEvents: Repository<TrackingEvent>;
   exceptions: MutableRepository<ExceptionCase>;
+  /** Real ELD/GPS position feed (Workstream G2.8). Absent ⇒ API-asserted only. */
+  telematics?: TelematicsProvider;
 }
 
 export interface StartShipmentInput {
@@ -64,7 +67,42 @@ export interface RecordEventInput {
  * workflow (§27.3). No status ever moves except through a legal transition.
  */
 export class TrackingService {
+  private readonly breaker = new CircuitBreaker();
   constructor(private readonly deps: TrackingServiceDeps) {}
+
+  /**
+   * Poll the telematics/ELD feed for a shipment's external ref and record each
+   * returned GPS fix as a real `location_update` tracking event (Workstream G2.8),
+   * replacing API-asserted positions. Circuit-broken; returns the number of
+   * positions recorded. No-op when no telematics provider is wired.
+   */
+  async pollTelematics(
+    ctx: RequestContext,
+    shipmentId: string,
+    trackingRef: string,
+  ): Promise<{ recorded: number }> {
+    return withSpan('TrackingService.pollTelematics', async () => {
+      authorize(ctx, 'tracking:manage', ctx.tenantId);
+      if (!this.deps.telematics) return { recorded: 0 };
+      const shipment = await this.requireShipment(ctx, shipmentId);
+      const positions = await this.breaker.execute(() =>
+        (this.deps.telematics as TelematicsProvider).positions([trackingRef]),
+      );
+      let recorded = 0;
+      for (const p of positions) {
+        await this.recordEvent(ctx, {
+          shipmentId: shipment.id,
+          type: 'location_update',
+          source: 'telematics',
+          location: { lat: p.lat, lng: p.lng },
+          actorType: 'system',
+          notes: p.speedMph != null ? `telematics fix @ ${p.speedMph} mph` : 'telematics fix',
+        });
+        recorded += 1;
+      }
+      return { recorded };
+    });
+  }
 
   /** Start tracking a booked shipment. Idempotent per booking (§19.1 step 14). */
   async startShipment(ctx: RequestContext, input: StartShipmentInput): Promise<{ shipmentId: string; replayed: boolean }> {

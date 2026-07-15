@@ -37,7 +37,7 @@ export interface CarrierResponder {
     loadId: string;
     brokerOfferCents: number;
     round: number;
-  }): number | null;
+  }): number | null | Promise<number | null>;
 }
 
 export interface CoverLoadOptions {
@@ -209,7 +209,7 @@ export class CoverLoadOrchestrator {
     let state: NegotiationState = { ...initialState(policy), status: 'initial_offer_sent' };
 
     for (let round = 0; round <= policy.maxCounters + 1; round += 1) {
-      const ask = options.responder.quote({
+      const ask = await options.responder.quote({
         carrierId: match.carrierId,
         availabilityId: match.availabilityId,
         loadId: load.id,

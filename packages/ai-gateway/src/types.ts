@@ -33,5 +33,7 @@ export interface ModelProvider {
  * §26.7 — authoritative facts never come from unvalidated model output).
  */
 export interface StructuredRequest<T> extends CompletionRequest {
-  schema: z.ZodType<T>;
+  /** Input is `unknown` — the schema validates raw parsed model output, and this
+   *  also admits schemas with defaults/transforms (input type ≠ output type). */
+  schema: z.ZodType<T, z.ZodTypeDef, unknown>;
 }

@@ -11,7 +11,7 @@ import type { LoadStatus } from './load-status';
  * version each time (§11.5).
  */
 
-export type LoadSource = 'manual' | 'internal_api' | 'csv' | 'tms' | 'webhook' | 'edi';
+export type LoadSource = 'manual' | 'internal_api' | 'csv' | 'tms' | 'webhook' | 'edi' | 'load_board';
 
 export interface LoadStop {
   kind: 'pickup' | 'delivery';

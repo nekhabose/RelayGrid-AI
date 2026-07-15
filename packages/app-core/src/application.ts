@@ -39,6 +39,20 @@ import type {
   TruckAvailability,
 } from '@relaygrid/domain';
 import { InMemoryEventBus, InMemoryIdempotencyStore } from '@relaygrid/events';
+import type { ModelGateway } from '@relaygrid/ai-gateway';
+import type {
+  ComplianceProvider,
+  EdiTransport,
+  EmailProvider,
+  InsuranceVerifier,
+  LoadBoardProvider,
+  MalwareScanner,
+  ObjectStore,
+  SmsProvider,
+  TelematicsProvider,
+  TelephonyProvider,
+  WhatsAppProvider,
+} from '@relaygrid/providers';
 import {
   LoggingAuditSink,
   SystemClock,
@@ -79,6 +93,7 @@ import { EdiService } from './edi-service';
 import { AuditReportService } from './audit-report-service';
 import { KeyManagementService } from './key-management-service';
 import { SlaService } from './sla-service';
+import { LoadBoardService } from './load-board-service';
 import { MockKms } from './mock-kms';
 import type { RequestContext } from '@relaygrid/contracts';
 import type { ServiceDeps } from './service-context';
@@ -120,6 +135,8 @@ export interface Application {
   auditReportService: AuditReportService;
   keyManagementService: KeyManagementService;
   slaService: SlaService;
+  /** Present only when a load-board provider is wired (Workstream G2.8). */
+  loadBoardService?: LoadBoardService;
   ports: {
     pings: Repository<Ping>;
     loads: MutableRepository<Load>;
@@ -193,6 +210,27 @@ export interface BuildOptions {
   slaTargets?: MutableRepository<SlaTarget>;
   /** KMS provider for customer-managed keys (defaults to the deterministic mock). */
   kms?: KmsProvider;
+  /**
+   * External providers (Phase G2). Every field is optional; when absent the
+   * corresponding service keeps its pre-G2 record-only behaviour, so the default
+   * in-memory build (and every existing test) is unchanged. Each is wired at the
+   * composition root from configuration and protected by a circuit breaker inside
+   * its service.
+   */
+  ai?: ModelGateway;
+  telephony?: TelephonyProvider;
+  sms?: SmsProvider;
+  whatsApp?: WhatsAppProvider;
+  messagingFrom?: string;
+  emailProvider?: EmailProvider;
+  emailFrom?: string;
+  objectStore?: ObjectStore;
+  malwareScanner?: MalwareScanner;
+  compliance?: ComplianceProvider;
+  insurance?: InsuranceVerifier;
+  telematics?: TelematicsProvider;
+  loadBoard?: LoadBoardProvider;
+  ediTransport?: EdiTransport;
   /** Auto-start shipment tracking when a booking is confirmed (default true). */
   autoStartTracking?: boolean;
   /** Build relationship/lane memory from marketplace events (default true). */
@@ -248,7 +286,7 @@ export function buildApplication(options: BuildOptions = {}): Application {
   const loadService = new LoadService({ ...base, loads });
   const carrierService = new CarrierService({ ...base, carriers });
   const availabilityService = new AvailabilityService({ ...base, availability });
-  const matchingService = new MatchingService({ ...base, loads, carriers, availability });
+  const matchingService = new MatchingService({ ...base, loads, carriers, availability, ai: options.ai });
   const negotiationService = new NegotiationService(base);
   const bookingService = new BookingService({ ...base, loads, availability, bookings });
   const brokerConfigService = new BrokerConfigService({ ...base, brokerConfigs });
@@ -267,9 +305,27 @@ export function buildApplication(options: BuildOptions = {}): Application {
 
   // Phase 2 services.
   const integrationService = new IntegrationService({ ...base, integrations, calls: integrationCalls });
-  const trackingService = new TrackingService({ ...base, shipments, trackingEvents, exceptions });
-  const documentService = new DocumentService({ ...base, documents, loads, trackingService });
-  const emailService = new EmailService({ ...base, emails });
+  const trackingService = new TrackingService({
+    ...base,
+    shipments,
+    trackingEvents,
+    exceptions,
+    telematics: options.telematics,
+  });
+  const documentService = new DocumentService({
+    ...base,
+    documents,
+    loads,
+    trackingService,
+    objectStore: options.objectStore,
+    malwareScanner: options.malwareScanner,
+  });
+  const emailService = new EmailService({
+    ...base,
+    emails,
+    emailProvider: options.emailProvider,
+    emailFrom: options.emailFrom,
+  });
   const tmsSyncService = new TmsSyncService({
     ...base,
     loadService,
@@ -283,7 +339,13 @@ export function buildApplication(options: BuildOptions = {}): Application {
   // Phase 3 services — carrier dispatcher side.
   const driverService = new DriverService({ ...base, drivers, reviews: reviewService });
   const carrierPreferenceService = new CarrierPreferenceService({ ...base, preferences });
-  const messagingService = new MessagingService({ ...base, messages });
+  const messagingService = new MessagingService({
+    ...base,
+    messages,
+    sms: options.sms,
+    whatsApp: options.whatsApp,
+    messagingFrom: options.messagingFrom,
+  });
   const carrierRecommendationService = new CarrierRecommendationService({
     ...base,
     offers,
@@ -295,7 +357,12 @@ export function buildApplication(options: BuildOptions = {}): Application {
   const appointmentService = new AppointmentService({ ...base, appointments, reviews: reviewService });
 
   // Phase 4 services — two-sided marketplace.
-  const fraudService = new FraudService({ ...base, cases: fraudCases });
+  const fraudService = new FraudService({
+    ...base,
+    cases: fraudCases,
+    compliance: options.compliance,
+    insurance: options.insurance,
+  });
   const relationshipService = new RelationshipService({ ...base, relationships: relationshipsRepo, lanes });
   const marketplaceService = new MarketplaceService({
     ...base,
@@ -319,7 +386,16 @@ export function buildApplication(options: BuildOptions = {}): Application {
     managedUsers,
     customRoles,
   });
-  const ediService = new EdiService({ ...base, loadService, loads, trackingService });
+  const ediService = new EdiService({
+    ...base,
+    loadService,
+    loads,
+    trackingService,
+    transport: options.ediTransport,
+  });
+  const loadBoardService = options.loadBoard
+    ? new LoadBoardService({ ...base, loadService, loadBoard: options.loadBoard })
+    : undefined;
   const auditReportService = new AuditReportService(base);
   const keyManagementService = new KeyManagementService({ ...base, keyRings, kms });
   const slaService = new SlaService({ ...base, slaTargets });
@@ -454,6 +530,7 @@ export function buildApplication(options: BuildOptions = {}): Application {
     auditReportService,
     keyManagementService,
     slaService,
+    loadBoardService,
     ports: {
       pings,
       loads,

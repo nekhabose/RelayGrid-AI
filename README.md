@@ -12,9 +12,12 @@ the backend correctness core of five phases:
 
 On top of the five feature phases, the **remediation phases** in [`gap.md`](./gap.md)
 harden the skeleton into a running system: **Phase G0** (durable Postgres persistence
-+ RLS, real JWT auth, edge hardening, CI/CD) and **Phase G1** (real Temporal execution,
-the transactional outbox + relay + dead-lettering, and database-enforced idempotency)
-are **complete and validated against real Postgres** — see the Phase G0 / G1 sections below.
++ RLS, real JWT auth, edge hardening, CI/CD), **Phase G1** (real Temporal execution,
+the transactional outbox + relay + dead-lettering, and database-enforced idempotency),
+and **Phase G2** (real external-provider adapters + the AI layer — Twilio, S3/SigV4,
+ClamAV, FMCSA/insurance feeds, AES-256-GCM KMS, load boards, EDI transport, telematics,
+and real Anthropic/OpenAI inference behind the gateway) are **complete and validated** —
+see the Phase G0 / G1 / G2 sections below.
 
 See [`plan.md`](./plan.md) for the full phased roadmap and per-epic status, and
 [`RelayGrid_AI_Product_and_Architecture_Requirements.md`](./RelayGrid_AI_Product_and_Architecture_Requirements.md)
@@ -194,6 +197,62 @@ REPOSITORY_BACKEND=postgres DATABASE_URL=postgres://relaygrid_api:change-me@loca
 cutover turns on against a live Temporal cluster in staging; broad per-service adoption
 of `withOutboxTransaction` (enforced by a lint rule); the SQS/SNS/Kafka broker adapter
 behind the `Broker` port (G2/G4).
+
+## Phase G2 — External Integrations & the AI Layer (make it do real work)
+
+Phase G2 (from [`gap.md`](./gap.md)) turns the platform from a deterministic rule
+engine wired to stubs into one that does **real external work** and runs **real model
+inference** — without changing a line of domain logic. Every capability is a real,
+**dependency-free** adapter behind its existing port, wired at **both** the API and
+workflow-worker composition roots by the shared `buildProvidersFromEnv`, protected by
+the existing `CircuitBreaker`, and **gated by configuration**: an unconfigured provider
+stays on its safe in-memory/noop/mock default, so the default build and every existing
+test are unchanged and a partially-configured environment still boots. New provider
+dependencies on services are all **optional** (absent ⇒ pre-G2 record-only behaviour).
+
+| Capability | Adapter | What's real | Wired into |
+|---|---|---|---|
+| **AI / LLM** (§26) | `AnthropicModelProvider` (default), `OpenAiModelProvider` (fallback) | Vendors' HTTP APIs, behind the `ModelGateway` (redaction, prompt registry, cross-provider fallback, **schema-validated** structured output) | `MatchingService` explanations (§4.7); `GatewayVoiceResponder` for the voice negotiation path (§26.3/§26.7) |
+| **Telephony** (§15) | `TwilioTelephonyProvider` | Twilio Calls API (Basic auth, form body, status mapping) | `telephony` port / voice seam |
+| **SMS + WhatsApp** (§17) | `TwilioSmsProvider`, `TwilioWhatsAppProvider` | Twilio Messages API (WhatsApp via `whatsapp:` scheme) | `MessagingService` actually delivers approved sends, records provider id |
+| **Email** (§19) | `HttpEmailProvider` | Transactional send API (Postmark/SendGrid/Resend shape) | `EmailService` sends the approved draft to the sender |
+| **Object storage** (§20) | `S3ObjectStore` | **AWS SigV4** (node:crypto, no SDK) — signed PUT + presigned GET | `DocumentService` stores bytes + returns presigned URLs |
+| **Malware scan** (§22) | `ClamAvScanner` | Real **clamd INSTREAM** TCP protocol | `DocumentService` uses the real verdict (fail-closed → quarantine) |
+| **Authority feed** (§23) | `FmcsaComplianceProvider` | FMCSA QCMobile (`allowedToOperate` + `oosDate`) | `FraudService` consumes the feed instead of a request boolean |
+| **Insurance feed** (§23) | `HttpInsuranceVerifier` | Coverage + expiry HTTP feed | `FraudService` (cargo-minimum check) |
+| **KMS** (§32) | `AesGcmKms` | **Real AES-256-GCM** envelope encryption (HKDF-derived per-KEK keys; GCM-authenticated) | `KeyManagementService` via `KMS_BACKEND=aes` |
+| **Load boards** (§11) | `HttpLoadBoardProvider` | DAT/Truckstop-style JSON search | `LoadBoardService` → guarded `LoadService.create` (idempotent) |
+| **EDI transport** (§25) | `HttpEdiTransport` | VAN/AS2 mailbox over HTTPS | `EdiService.pollTransport` → deterministic `parseX12` |
+| **Telematics** (§16) | `HttpTelematicsProvider` | Project44/FourKites/MacroPoint positions | `TrackingService.pollTelematics` records `location_update` events |
+| **Maps** (§13) | `HttpMapsProvider` | HTTP geocode + real haversine distance | `MapsProvider` port |
+
+**The "AI proposes, domain executes" boundary holds under real model variance.** The
+gateway forces the model through `CallExtractionSchema`; only a validated rate on a
+quotable outcome ever crosses into negotiation (`extractionToQuote`), and an invalid or
+failed extraction becomes a non-quote — never an invented price. Match ranking stays
+100% deterministic; the model only annotates eligible results, and a model outage is
+swallowed. A feed verdict (e.g. FMCSA reporting inactive authority) overrides the
+request-body claim and forces a `block`.
+
+**Validated:** **404 unit/integration tests** (38 new for G2), a clean `pnpm -r build`
+and `pnpm lint`, and a booted API (mock AI) passing the HTTP smoke test. Every adapter
+is proven against a **local fake vendor server** (`node:http`) or a **fake clamd**
+(`node:net`) or **real `node:crypto`** — no vendor account required.
+
+```bash
+# Bring providers online by configuration (see .env.example for the full set):
+AI_DEFAULT_PROVIDER=anthropic ANTHROPIC_API_KEY=sk-... \
+TWILIO_ACCOUNT_SID=AC... TWILIO_AUTH_TOKEN=... MESSAGING_FROM=+1... \
+S3_BUCKET=relaygrid-docs AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
+CLAMAV_HOST=localhost FMCSA_WEB_KEY=... KMS_BACKEND=aes KMS_ROOT_KEY=$(openssl rand -base64 32) \
+  node apps/api/dist/main.js
+```
+
+**Deferred by design (tracked in `gap.md`):** the live voice-service streaming topology
+(Twilio call ↔ gateway in real time, human-transfer/SMS-fallback); IMAP/OAuth inbound-mail
+polling (send is done); native AS2/SFTP EDI transport behind the same port; per-vendor
+load-board field mappings; a cloud-KMS (AWS/GCP/Azure) adapter behind the same
+`KmsProvider` port.
 
 ## Phase 1 — broker-side load coverage
 

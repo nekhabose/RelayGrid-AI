@@ -2,6 +2,7 @@ import { NativeConnection, Worker } from '@temporalio/worker';
 import { createLogger } from '@relaygrid/observability';
 import {
   buildApplication,
+  buildProvidersFromEnv,
   InMemoryWorkflowClient,
   type Application,
   type BuildOptions,
@@ -41,9 +42,16 @@ function composeWorkerApp(logger: ReturnType<typeof createLogger>): {
   relay: OutboxRelay | null;
 } {
   const usePostgres = process.env.REPOSITORY_BACKEND === 'postgres';
+  // The worker's activities delegate to app-core services, so it wires the SAME
+  // external providers as the API (Phase G2) — an activity that sends/scans/verifies
+  // uses the real vendor, not a stub.
+  const providers = buildProvidersFromEnv(process.env, logger);
   if (!usePostgres) {
     logger.warn('workflow-worker using in-memory backend — activities are non-durable (dev only)');
-    return { app: buildApplication({ logger, workflows: new InMemoryWorkflowClient(logger) }), relay: null };
+    return {
+      app: buildApplication({ logger, workflows: new InMemoryWorkflowClient(logger), ...providers }),
+      relay: null,
+    };
   }
 
   const pool = createPool(process.env.DATABASE_URL);
@@ -51,6 +59,7 @@ function composeWorkerApp(logger: ReturnType<typeof createLogger>): {
   const app = buildApplication({
     logger,
     ...ports,
+    ...providers,
     idempotency: new PgIdempotencyStore(pool),
     events: new OutboxEventBus(pool, logger),
     workflows: new InMemoryWorkflowClient(logger),

@@ -132,6 +132,9 @@ importers:
 
   packages/app-core:
     dependencies:
+      '@relaygrid/ai-gateway':
+        specifier: workspace:*
+        version: link:../ai-gateway
       '@relaygrid/contracts':
         specifier: workspace:*
         version: link:../contracts
@@ -144,6 +147,9 @@ importers:
       '@relaygrid/observability':
         specifier: workspace:*
         version: link:../observability
+      '@relaygrid/providers':
+        specifier: workspace:*
+        version: link:../providers
 
   packages/contracts:
     dependencies:

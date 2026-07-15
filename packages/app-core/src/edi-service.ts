@@ -12,6 +12,7 @@ import {
 } from '@relaygrid/domain';
 import { buildEnvelope } from '@relaygrid/events';
 import { withSpan } from '@relaygrid/observability';
+import { CircuitBreaker, type EdiTransport } from '@relaygrid/providers';
 import { authorize } from './authorize';
 import { audit, type ServiceDeps } from './service-context';
 import type { LoadService } from './load-service';
@@ -21,6 +22,8 @@ export interface EdiServiceDeps extends ServiceDeps {
   loadService: LoadService;
   loads: MutableRepository<Load>;
   trackingService: TrackingService;
+  /** VAN/AS2/SFTP transport (Workstream G2.8). Absent ⇒ HTTP-posted payloads only. */
+  transport?: EdiTransport;
 }
 
 /** Rough US state centroids so an EDI 204 (which carries no lat/lng) still
@@ -62,7 +65,35 @@ export interface IngestStatusResult {
  * never double-creates a load. Gated by `edi:process`.
  */
 export class EdiService {
+  private readonly breaker = new CircuitBreaker();
   constructor(private readonly deps: EdiServiceDeps) {}
+
+  /**
+   * Drain the trading-partner mailbox over the real transport (spec §25 /
+   * Workstream G2.8) and route each interchange through the same guarded ingest
+   * used for HTTP-posted payloads: a 204 → tender, a 214 → status, decided by
+   * which transaction set the parsed interchange carries. Circuit-broken; a
+   * transport outage never stalls the caller. No-op when no transport is wired.
+   */
+  async pollTransport(ctx: RequestContext): Promise<{ received: number; tenders: number; statuses: number }> {
+    return withSpan('EdiService.pollTransport', async () => {
+      authorize(ctx, 'edi:process', ctx.tenantId);
+      if (!this.deps.transport) return { received: 0, tenders: 0, statuses: 0 };
+      const inbound = await this.breaker.execute(() => (this.deps.transport as EdiTransport).receive());
+      let tenders = 0;
+      let statuses = 0;
+      for (const msg of inbound) {
+        if (/\bST\*204\b/.test(msg.payload)) {
+          await this.ingestTender(ctx, msg.payload);
+          tenders += 1;
+        } else if (/\bST\*214\b/.test(msg.payload)) {
+          await this.ingestStatus(ctx, msg.payload);
+          statuses += 1;
+        }
+      }
+      return { received: inbound.length, tenders, statuses };
+    });
+  }
 
   /** Ingest an EDI 204 Motor Carrier Load Tender interchange → load(s). */
   async ingestTender(ctx: RequestContext, raw: string): Promise<IngestTenderResult> {

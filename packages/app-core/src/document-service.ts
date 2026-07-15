@@ -18,6 +18,7 @@ import {
 } from '@relaygrid/domain';
 import { buildEnvelope } from '@relaygrid/events';
 import { withSpan } from '@relaygrid/observability';
+import { CircuitBreaker, type MalwareScanner, type ObjectStore } from '@relaygrid/providers';
 import { authorize } from './authorize';
 import { audit, type ServiceDeps } from './service-context';
 import type { TrackingService } from './tracking-service';
@@ -26,6 +27,10 @@ export interface DocumentServiceDeps extends ServiceDeps {
   documents: MutableRepository<DocumentRecord>;
   loads: Repository<Load>;
   trackingService: TrackingService;
+  /** Real object storage (Workstream G2.5). Absent ⇒ metadata-only + fabricated URL. */
+  objectStore?: ObjectStore;
+  /** Real malware scanning (Workstream G2.5). Absent ⇒ trust the client verdict. */
+  malwareScanner?: MalwareScanner;
 }
 
 export interface IngestDocumentInput {
@@ -38,8 +43,11 @@ export interface IngestDocumentInput {
   loadId?: string | null;
   shipmentId?: string | null;
   carrierId?: string | null;
-  /** Simulated malware-scan verdict (the scan itself is a provider seam). */
+  /** Simulated malware-scan verdict, used only when no real scanner + bytes are present. */
   scanClean?: boolean;
+  /** The document bytes. When present with a wired scanner/store, the file is
+   *  really scanned and stored (Workstream G2.5) rather than metadata-only. */
+  bytes?: Buffer;
 }
 
 export interface IngestDocumentResult {
@@ -56,7 +64,27 @@ export interface IngestDocumentResult {
  * the shipment lifecycle. Storage keys are tenant-prefixed for isolation (§22.4).
  */
 export class DocumentService {
+  private readonly breaker = new CircuitBreaker();
   constructor(private readonly deps: DocumentServiceDeps) {}
+
+  /** Real malware verdict when a scanner and bytes are both present; otherwise the
+   *  caller-supplied verdict. A scan error is fail-closed → quarantine (§22.3). */
+  private async scanVerdict(input: IngestDocumentInput): Promise<boolean> {
+    if (this.deps.malwareScanner && input.bytes) {
+      try {
+        const result = await this.breaker.execute(() =>
+          (this.deps.malwareScanner as MalwareScanner).scan(input.bytes as Buffer),
+        );
+        return result.clean;
+      } catch (err) {
+        this.deps.logger.error('malware scan failed; quarantining', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return false;
+      }
+    }
+    return input.scanClean ?? true;
+  }
 
   async ingest(ctx: RequestContext, input: IngestDocumentInput): Promise<IngestDocumentResult> {
     return withSpan('DocumentService.ingest', async () => {
@@ -79,8 +107,26 @@ export class DocumentService {
       });
       await this.deps.documents.insert(ctx, doc);
 
+      // Store the bytes at the tenant-prefixed key before scanning (Workstream G2.5).
+      if (this.deps.objectStore && input.bytes) {
+        try {
+          await this.breaker.execute(() =>
+            (this.deps.objectStore as ObjectStore).put({
+              key: doc.storageKey,
+              body: input.bytes as Buffer,
+              contentType: input.contentType,
+            }),
+          );
+        } catch (err) {
+          this.deps.logger.error('object store put failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
       // Malware scan (§22.3) — quarantine on failure, never process further.
-      doc = markScanned(doc, input.scanClean ?? true, nowIso);
+      const scanClean = await this.scanVerdict(input);
+      doc = markScanned(doc, scanClean, nowIso);
       await this.deps.documents.update(ctx, doc, doc.version - 1);
 
       // Duplicate detection by checksum (§22.3), scoped to the tenant.
@@ -201,9 +247,13 @@ export class DocumentService {
     return rows;
   }
 
-  /** A time-limited signed URL for a stored document (§22.4). Storage is a seam. */
+  /** A time-limited signed URL for a stored document (§22.4). Uses the real object
+   *  store's presigned URL when wired (Workstream G2.5), else a placeholder. */
   async signedUrl(ctx: RequestContext, id: string, ttlSeconds = 300): Promise<string> {
     const doc = await this.requireDocument(ctx, id);
+    if (this.deps.objectStore) {
+      return this.deps.objectStore.signedGetUrl(doc.storageKey, ttlSeconds);
+    }
     const expires = this.deps.clock.now().getTime() + ttlSeconds * 1000;
     return `s3://relaygrid/${doc.storageKey}?expires=${expires}&sig=signed`;
   }

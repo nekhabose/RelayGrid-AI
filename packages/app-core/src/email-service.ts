@@ -16,11 +16,16 @@ import {
 } from '@relaygrid/domain';
 import { buildEnvelope } from '@relaygrid/events';
 import { withSpan } from '@relaygrid/observability';
+import { CircuitBreaker, type EmailProvider } from '@relaygrid/providers';
 import { authorize } from './authorize';
 import { audit, type ServiceDeps } from './service-context';
 
 export interface EmailServiceDeps extends ServiceDeps {
   emails: MutableRepository<EmailMessage>;
+  /** Real SMTP/HTTP email send (Workstream G2.4). Absent ⇒ record-only. */
+  emailProvider?: EmailProvider;
+  /** The sending mailbox address (e.g. ops@broker.example). */
+  emailFrom?: string;
 }
 
 export interface IngestEmailInput {
@@ -51,7 +56,33 @@ const DEFAULT_AUTOMATION: EmailAutomationConfig = {
  * the thread-level audit trail (§16.4).
  */
 export class EmailService {
+  private readonly breaker = new CircuitBreaker();
   constructor(private readonly deps: EmailServiceDeps) {}
+
+  /** Send an approved reply through the real provider (Workstream G2.4),
+   *  circuit-broken. Returns the provider message id, or null when no provider is
+   *  wired or the send failed (the durable record already exists). */
+  private async deliver(email: EmailMessage, correlationId: string): Promise<string | null> {
+    if (!this.deps.emailProvider || !this.deps.emailFrom) return null;
+    try {
+      const { messageId } = await this.breaker.execute(() =>
+        (this.deps.emailProvider as EmailProvider).send({
+          // Reply goes to the original sender.
+          to: email.from,
+          from: this.deps.emailFrom as string,
+          subject: `Re: ${email.subject}`,
+          body: email.draftBody ?? '',
+          correlationId,
+        }),
+      );
+      return messageId;
+    } catch (err) {
+      this.deps.logger.error('email provider send failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    }
+  }
 
   async ingest(ctx: RequestContext, input: IngestEmailInput): Promise<EmailMessage> {
     return withSpan('EmailService.ingest', async () => {
@@ -141,13 +172,15 @@ export class EmailService {
       const updated = applyEmailDecision(current, decision, input.draftBody, this.deps.clock.now().toISOString());
       await this.deps.emails.update(ctx, updated, current.version);
 
+      const providerMessageId =
+        decision.action === 'send' ? await this.deliver(updated, ctx.correlationId) : null;
       await this.deps.events.publish(
         buildEnvelope(this.deps.ids, this.deps.clock, {
           ctx,
           type: decision.action === 'send' ? 'email.sent' : 'email.drafted',
           aggregateId: id,
           aggregateType: 'email',
-          payload: { action: decision.action, reason: decision.reason, threadId: updated.threadId },
+          payload: { action: decision.action, reason: decision.reason, threadId: updated.threadId, providerMessageId },
         }),
       );
       await audit(this.deps, ctx, {
@@ -173,13 +206,14 @@ export class EmailService {
       : { action: 'suppress', reason: 'human rejected' };
     const updated = applyEmailDecision(current, decision, current.draftBody ?? '', this.deps.clock.now().toISOString());
     await this.deps.emails.update(ctx, updated, current.version);
+    const providerMessageId = send ? await this.deliver(updated, ctx.correlationId) : null;
     await this.deps.events.publish(
       buildEnvelope(this.deps.ids, this.deps.clock, {
         ctx,
         type: send ? 'email.sent' : 'email.drafted',
         aggregateId: id,
         aggregateType: 'email',
-        payload: { action: decision.action, approvedBy: ctx.userId },
+        payload: { action: decision.action, approvedBy: ctx.userId, providerMessageId },
       }),
     );
     await audit(this.deps, ctx, {
