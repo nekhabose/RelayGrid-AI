@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import type { BuildOptions, DrDrill, TmsLink } from '@relaygrid/app-core';
+import type { BuildOptions, DrDrill, PilotProvisioning, TmsLink } from '@relaygrid/app-core';
 import type {
   Appointment,
   BrokerConfig,
@@ -21,6 +21,7 @@ import type {
   ManagedUser,
   Message,
   ReviewRequest,
+  RolloutState,
   Shipment,
   SlaTarget,
   TenantKeyRing,
@@ -80,5 +81,8 @@ export function buildPgRepositories(pool: Pool): BuildOptions {
     slaTargets: new PgStore<SlaTarget>(pool, 'sla_targets'),
     // Phase G4 — DR drill ledger.
     drDrills: new PgStore<DrDrill>(pool, 'dr_drills'),
+    // Phase G5 — progressive-delivery rollouts + pilot-tenant backfill ledgers.
+    rollouts: new PgStore<RolloutState>(pool, 'rollouts'),
+    provisionings: new PgStore<PilotProvisioning>(pool, 'pilot_provisionings'),
   };
 }

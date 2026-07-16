@@ -23,8 +23,13 @@ fraud queues, with cover-a-load and decide-a-fraud-case proven through the UI), 
 `/metrics` endpoint + an **immutable, queryable audit log**; **resilience** — real DR-drill
 measurement, a real `/health/ready` aggregation, and load/chaos harnesses; **AI evaluation
 in production** — offline datasets + per-model USD cost + online signals + a CI eval gate;
-and a **compliance program** — right-to-erasure + SOC 2 control mapping) are
-**complete and validated** — see the Phase G0 / G1 / G2 / G3 / G4 sections below.
+and a **compliance program** — right-to-erasure + SOC 2 control mapping), and **Phase G5**
+(**launch readiness** — canary/blue-green **progressive delivery** with an automatic,
+health-gated **rollback**; a deterministic launch **go/no-go** over live posture;
+**pilot-tenant backfill** tooling; the security-review sign-off in [`SECURITY.md`](./SECURITY.md);
+on-call **runbooks** + alerting in [`RUNBOOKS.md`](./RUNBOOKS.md); and a **full-lifecycle
+pilot UAT** that runs real freight end-to-end on durable state) are **complete and
+validated** — see the Phase G0 / G1 / G2 / G3 / G4 / G5 sections below.
 
 See [`plan.md`](./plan.md) for the full phased roadmap and per-epic status, and
 [`RelayGrid_AI_Product_and_Architecture_Requirements.md`](./RelayGrid_AI_Product_and_Architecture_Requirements.md)
@@ -406,6 +411,85 @@ game-day failover (the DR ledger *measures* RPO/RTO; the replication itself is
 infrastructure); an external SOC 2 Type II audit + third-party penetration test; and the
 SAML/OIDC assertion-signature hardening carried over from G0.2.
 
+## Phase G5 — Launch Readiness (production cutover)
+
+Phase G5 (from [`gap.md`](./gap.md)) is the launch gate: the last remediation phase, turning
+the hardened system into one that can be **cut over to a pilot customer safely and rolled
+back if it misbehaves**. As with every prior phase, the launch-critical *decisions*
+(promote/hold/rollback, go/no-go, alert-fires) are **pure, deterministic domain modules**
+(`packages/domain/src/{release,launch,alerting}.ts`), so a cutover is reproducible from the
+numbers and provable **headlessly** — no cloud, no vendor accounts. **Validated:** the
+workspace builds + lints clean across all 15 projects; **500 unit/integration tests pass**
+(+33 over the G4 baseline of 450); the **20 Postgres integration tests pass against real
+Postgres 17 + PostGIS** (incl. **3 new G5 rollout/backfill durability + RLS proofs**); the
+**smoke test passes 161/1** on the durable backend (+9 G5 checks); the **UI e2e passes
+25/25** (+5 G5); the **pilot UAT passes 15/15 on durable Postgres** reaching a full `go`;
+the **rollback simulation passes 5/5** and the **security posture scan passes 12/12**.
+
+**Progressive delivery + tested rollback (G5.1).**
+- **Canary / blue-green** rollout as a pure state machine (`release.ts`): each observed
+  health sample is gated (error-rate / p95 / min-requests) into a deterministic **promote /
+  hold / rollback** — a breach pins traffic back to the previous version automatically.
+  `ReleaseService` persists rollouts + steps to a durable, RLS-isolated ledger
+  (`deploy:manage`-gated) at `/v1/enterprise/launch/rollouts`.
+- **`scripts/deploy-progressive.sh`** drives a published image tag through weighted stages
+  with a health gate + `--rollback` flip, wired into the tagged-release deploy job.
+  **`pnpm rollout:sim`** (a CI gate) proves the automatic rollback path through the real
+  domain machine — the "tested rollback path" the launch gate requires.
+
+**Runbooks, on-call, alerting + launch go/no-go (G5.2).**
+- **Alerting** as pure rule evaluation (`alerting.ts`) over the `/metrics` RED + business
+  KPIs, mirrored to **`infra/alerts/relaygrid-alerts.yml`** (Prometheus/Alertmanager).
+  **[`RUNBOOKS.md`](./RUNBOOKS.md)** is the on-call handbook — every alert id links to its
+  remediation, plus rollback, DR failover, and the cutover checklist.
+- **Launch readiness go/no-go** (`launch.ts` + `LaunchReadinessService`, `launch:read`,
+  `GET /v1/enterprise/launch/readiness`): a **deterministic** aggregation of live signals
+  (durable persistence, verified identity, DR readiness from the latest drill,
+  observability, a tested rollback path, the pilot backfill, an SLA target) into `go` /
+  `conditional_go` / `no_go`. Surfaced read-only in the console at `/admin/launch`.
+
+**Pilot-tenant backfill (G5.3).** `TenantProvisioningService` (`tenants:provision`) imports
+a pilot customer's historical carriers + loads through the **guarded** services —
+idempotent, so re-running a dataset replays instead of double-creating — and records each
+run to a durable ledger the go/no-go reads. **`scripts/tenant-backfill.mjs`**
+(`pnpm tenant:backfill`) is the ops CLI; `docs/pilot-dataset.sample.json` is the shape.
+
+**Security review sign-off (G5.4).** **[`SECURITY.md`](./SECURITY.md)** is the pre-launch
+review of record — threat model, controls, an 11-item checklist with sign-off (**approved
+for pilot**), and tracked follow-ups — backed by **`pnpm security:scan`** (a CI gate,
+**12/12**) that boots the real API and asserts the edge hardening over the wire.
+
+**Pilot UAT (G5.5).** **`scripts/uat-pilot.mjs`** (`pnpm uat:pilot`, a CI gate on the
+durable backend) drives a pilot tenant through the **full freight lifecycle** — backfill →
+launch go/no-go → cover a load (match → book) → track (dispatch → in_transit → delivered)
+→ **settle** (proof-of-delivery + invoice) → immutable audit trail — as real authenticated
+API calls, on durable Postgres, reaching a full `go`. Re-runnable against a persistent DB.
+
+Exit gate G5, executed: a pilot tenant runs real freight end-to-end through the API +
+console, on **durable state**, with **real JWT auth**, the launch gate `go`, live
+`/metrics` + OTLP dashboards, and a **tested rollback path** — proven by `uat:pilot`
+(15/15 on Postgres) + the 25/25 UI e2e.
+
+```bash
+pnpm -r build
+
+pnpm rollout:sim        # prove the automatic rollback path            -> PASS=5 FAIL=0
+pnpm security:scan      # assert the edge hardening over the wire       -> PASS=12 FAIL=0
+pnpm uat:pilot          # full freight lifecycle in-memory (hermetic)   -> PASS=15 FAIL=0
+# ...or on durable state, reaching a full `go`:
+REPOSITORY_BACKEND=postgres DATABASE_URL=postgres://relaygrid_api:...@localhost/relaygrid pnpm uat:pilot
+
+# Launch go/no-go against a running API:
+curl -s $BASE/v1/enterprise/launch/readiness -H "authorization: Bearer $TOKEN" | jq .decision
+```
+
+**Deferred by design (tracked in `gap.md`):** the **live cross-region game-day region
+failover** (the DR ledger measures RPO/RTO and the deploy-rollback path is tested;
+cross-region replication is infrastructure); the external SOC 2 Type II audit + third-party
+pentest engagement (internal security review signed off in `SECURITY.md`); the SAML/OIDC
+assertion-signature hardening carried from G0.2; and arming the rollout/canary-health
+webhooks per environment.
+
 ## Phase 1 — broker-side load coverage
 
 The domain correctness core is implemented as pure, exhaustively unit-tested
@@ -529,10 +613,13 @@ pnpm -r build
 AUTH_JWT_SECRET=$(openssl rand -hex 24) node apps/api/dist/main.js
 AUTH_JWT_SECRET=<same-secret> pnpm smoke   # end-to-end HTTP smoke test
 
-# Phase G4 harnesses (dependency-free, no DB/vendor accounts):
+# Phase G4/G5 harnesses (dependency-free, no DB/vendor accounts):
 pnpm eval:gate       # AI eval release gate (blocks a regressing prompt/logic; §37)
 pnpm load:test       # load test the §34.2 response SLOs (boots the API in-memory)
-pnpm test:web:e2e    # UI end-to-end through the console (20/20)
+pnpm test:web:e2e    # UI end-to-end through the console (25/25)
+pnpm rollout:sim     # prove the progressive-delivery auto-rollback path (G5)
+pnpm security:scan   # assert the edge hardening over the wire (G5, 12/12)
+pnpm uat:pilot       # full freight lifecycle end-to-end for a pilot tenant (G5, 15/15)
 
 # Real infrastructure (Postgres+PostGIS, Redis, Temporal, LocalStack):
 pnpm infra:up

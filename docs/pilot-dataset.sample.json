@@ -1,0 +1,49 @@
+{
+  "label": "pilot-acme-freight",
+  "carriers": [
+    {
+      "idempotencyKey": "pilot:carrier:acme",
+      "legalName": "Acme Trucking",
+      "mcNumber": "111111",
+      "equipmentTypes": ["dry_van"],
+      "operatingStates": ["IL", "TX"],
+      "preferred": true
+    },
+    {
+      "idempotencyKey": "pilot:carrier:bravo",
+      "legalName": "Bravo Logistics",
+      "mcNumber": "222222",
+      "equipmentTypes": ["reefer"],
+      "operatingStates": ["CA", "TX"],
+      "preferred": false
+    }
+  ],
+  "loads": [
+    {
+      "idempotencyKey": "pilot:load:hist-1",
+      "reference": "HIST-1",
+      "source": "manual",
+      "equipment": "dry_van",
+      "commodity": "palletized freight",
+      "weightLbs": 38000,
+      "pickup": {
+        "kind": "pickup",
+        "city": "Chicago",
+        "state": "IL",
+        "location": { "lat": 41.85, "lng": -87.65 },
+        "windowStart": "2026-08-01T08:00:00.000Z",
+        "windowEnd": "2026-08-01T20:00:00.000Z"
+      },
+      "delivery": {
+        "kind": "delivery",
+        "city": "Dallas",
+        "state": "TX",
+        "location": { "lat": 32.78, "lng": -96.8 },
+        "windowStart": "2026-08-03T08:00:00.000Z",
+        "windowEnd": "2026-08-03T16:00:00.000Z"
+      },
+      "targetRate": { "cents": 180000, "currency": "USD" },
+      "maxRate": { "cents": 240000, "currency": "USD" }
+    }
+  ]
+}

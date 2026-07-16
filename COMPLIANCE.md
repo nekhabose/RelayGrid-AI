@@ -1,10 +1,12 @@
-# RelayGrid AI — Compliance Program (Phase G4)
+# RelayGrid AI — Compliance Program (Phases G4–G5)
 
 This document maps RelayGrid's implemented controls to a SOC 2 Type II readiness
 posture and records the data-protection and penetration-test program. It is the
-"compliance program" workstream of Phase G4 (see [`gap.md`](./gap.md) §4, Phase
-G4). Controls marked ✅ are implemented in code and proven by tests; controls
-marked ⏳ are process/topology items that turn on with the production environment.
+"compliance program" workstream of Phase G4, extended by the Phase G5 launch-readiness
+controls — progressive delivery with a tested rollback path, and the security review
+sign-off in [`SECURITY.md`](./SECURITY.md) (see [`gap.md`](./gap.md) §4). Controls marked
+✅ are implemented in code and proven by tests; controls marked ⏳ are process/topology
+items that turn on with the production environment.
 
 ## 1. SOC 2 Trust Services Criteria → control mapping
 
@@ -20,6 +22,8 @@ marked ⏳ are process/topology items that turn on with the production environme
 | CC7.2 — Monitoring / anomaly detection | OTLP traces + Prometheus metrics + audit anomaly detection (G4, `packages/observability`) | ✅ |
 | CC7.3 — Incident readiness (DR) | Measured DR drills + readiness assessment (G4, `packages/app-core/src/dr-service.ts`) | ✅ |
 | CC8.1 — Change management (AI) | Eval-gated prompt promotion + release gates (G4, `packages/ai-gateway`) | ✅ |
+| CC8.1 — Change management (deploy) | Progressive delivery (canary/blue-green) with a health-gated, **automatic rollback** (G5, `packages/domain/src/release.ts`) | ✅ |
+| CC9.1 — Launch readiness gate | Deterministic go/no-go over live posture (G5, `packages/app-core/src/launch-readiness-service.ts`) | ✅ |
 
 ### Availability
 
@@ -28,7 +32,7 @@ marked ⏳ are process/topology items that turn on with the production environme
 | A1.1 — Capacity / performance targets | Load-test harness vs §34.2 SLOs (`scripts/load-test.mjs`) | ✅ |
 | A1.2 — Backup & recovery | DR drill ledger measures RPO/RTO; automated backups/PITR | ⏳ (topology) |
 | A1.2 — Resilience | Circuit breakers, transactional outbox + DLQ, idempotency, graceful degradation (G1/G2) | ✅ |
-| A1.3 — Recovery testing | Game-day drill recording + readiness gate; live region failover | ✅ ledger / ⏳ live |
+| A1.3 — Recovery testing | Game-day drill recording + readiness gate; **tested deploy-rollback path** (`scripts/rollout-sim.mjs`); live region failover | ✅ ledger + rollback / ⏳ live failover |
 
 ### Confidentiality
 
@@ -95,7 +99,7 @@ construction; remaining items are environment/process:
 | SSRF / vendor egress | Vendor calls go through typed adapters behind circuit breakers | ✅ Closed (G2) |
 | Insufficient logging & monitoring | OTLP traces, metrics, immutable audit log | ✅ Closed (G4) |
 | SSO assertion-signature verification (enterprise JIT) | SAML/OIDC assertion signature verification | ⏳ Tracked (G0.2 follow-up) |
-| Third-party pentest engagement | External firm engagement + remediation cycle | ⏳ Process |
+| Third-party pentest engagement | External firm engagement + remediation cycle | ⏳ Process (internal review signed off in [`SECURITY.md`](./SECURITY.md); `pnpm security:scan` 12/12) |
 
 ## 5. Deferred by design (turn on with the production environment)
 

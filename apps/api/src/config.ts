@@ -56,6 +56,8 @@ const EnvSchema = z
     // ---- Resilience & compliance (G4) ----
     DR_REGION: z.string().default('primary'),
     DR_MIN_HEALTHY_REGIONS: z.coerce.number().int().nonnegative().default(2),
+    DR_RPO_MINUTES: z.coerce.number().int().positive().default(5),
+    DR_RTO_MINUTES: z.coerce.number().int().positive().default(60),
     DATA_RETENTION_DAYS: z.coerce.number().int().positive().default(2555), // ~7y default
   })
   .superRefine((env, ctx) => {
@@ -120,6 +122,8 @@ export interface ObservabilityConfig {
 export interface ResilienceConfig {
   region: string;
   minHealthyRegions: number;
+  rpoMinutes: number;
+  rtoMinutes: number;
   dataRetentionDays: number;
 }
 
@@ -178,6 +182,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     resilience: {
       region: e.DR_REGION,
       minHealthyRegions: e.DR_MIN_HEALTHY_REGIONS,
+      rpoMinutes: e.DR_RPO_MINUTES,
+      rtoMinutes: e.DR_RTO_MINUTES,
       dataRetentionDays: e.DATA_RETENTION_DAYS,
     },
   };

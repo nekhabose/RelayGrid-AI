@@ -563,6 +563,30 @@ check "retention policy is readable -> 200"    "200" "$(status GET /v1/enterpris
 check "dispatcher lacks compliance:erase -> 403" "403" "$(status POST /v1/enterprise/compliance/erasure "$TOKEN_A" '{"subjectType":"driver","subjectId":"nope"}')"
 check "erasure of a missing driver -> 404"     "404" "$(status POST /v1/enterprise/compliance/erasure "$TOKEN_OWNER" '{"subjectType":"driver","subjectId":"00000000-0000-0000-0000-000000000000"}')"
 
+echo
+echo "Phase G5 launch readiness (progressive delivery, backfill, go/no-go)"
+# --- Progressive delivery: start a canary and roll it back (tested rollback path) ---
+check "dispatcher lacks deploy:manage -> 403" "403" "$(status POST /v1/enterprise/launch/rollouts "$TOKEN_A" '{"strategy":"canary","fromVersion":"v1","toVersion":"v2"}')"
+ROLLOUT=$(jpost /v1/enterprise/launch/rollouts "$TOKEN_OWNER" '{"strategy":"canary","fromVersion":"v1","toVersion":"v2"}')
+ROLLOUT_ID=$(field "$ROLLOUT" id)
+check "owner starts a canary rollout"          "yes" "$([ -n "$ROLLOUT_ID" ] && echo yes || echo no)"
+ROLLED=$(jpost "/v1/enterprise/launch/rollouts/$ROLLOUT_ID/steps" "$TOKEN_OWNER" '{"requestCount":200,"errorRate":0.4,"p95LatencyMs":120}')
+check "a bad canary rolls back"                "yes" "$(printf '%s' "$ROLLED" | grep -q '"status":"rolled_back"' && echo yes || echo no)"
+
+# --- Pilot backfill through the guarded services (idempotent) ---
+BF='{"label":"smoke-pilot","carriers":[{"idempotencyKey":"smoke:bf:carrier:1","legalName":"Backfill Freight","mcNumber":"777777","equipmentTypes":["dry_van"],"operatingStates":["IL","TX"],"preferred":true}]}'
+check "dispatcher lacks tenants:provision -> 403" "403" "$(status POST /v1/enterprise/launch/backfill "$TOKEN_A" "$BF")"
+BF1=$(jpost /v1/enterprise/launch/backfill "$TOKEN_OWNER" "$BF")
+check "owner backfills a pilot carrier"        "yes" "$(printf '%s' "$BF1" | grep -q '"carriersCreated":1' && echo yes || echo no)"
+BF2=$(jpost /v1/enterprise/launch/backfill "$TOKEN_OWNER" "$BF")
+check "re-running the backfill is idempotent"  "yes" "$(printf '%s' "$BF2" | grep -q '"carriersReplayed":1' && echo yes || echo no)"
+
+# --- Launch readiness go/no-go (a healthy drill was recorded above) ---
+check "dispatcher lacks launch:read -> 403"    "403" "$(status GET /v1/enterprise/launch/readiness "$TOKEN_A")"
+READINESS=$(curl -s -H "authorization: Bearer $TOKEN_OWNER" "$BASE/v1/enterprise/launch/readiness")
+check "launch readiness returns a decision"    "yes" "$(printf '%s' "$READINESS" | grep -q '"decision"' && echo yes || echo no)"
+check "launch readiness has no blockers"       "yes" "$(printf '%s' "$READINESS" | grep -q '"blockers":\[\]' && echo yes || echo no)"
+
 echo "-------------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

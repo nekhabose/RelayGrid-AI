@@ -37,3 +37,7 @@ export * from './edi';
 export * from './audit-report';
 export * from './encryption';
 export * from './sla';
+// Phase G5 — launch readiness (progressive delivery, go/no-go, alerting)
+export * from './release';
+export * from './launch';
+export * from './alerting';

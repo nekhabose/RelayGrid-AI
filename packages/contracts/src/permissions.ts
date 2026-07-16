@@ -69,6 +69,10 @@ export const PERMISSIONS = [
   'sla:read', // enterprise SLA + DR readiness reporting (§33.1, §33.4)
   'edi:process', // EDI interchange ingestion (§25)
   'compliance:erase', // data-retention / right-to-erasure (Phase G4, §32)
+  // Phase G5 permissions (launch readiness)
+  'launch:read', // launch-readiness go/no-go posture (Phase G5)
+  'deploy:manage', // progressive-delivery rollout + rollback control (Phase G5)
+  'tenants:provision', // pilot-tenant provisioning / historical backfill (Phase G5)
   // Phase 0 reference-flow permissions
   'ping:create',
   'ping:read',

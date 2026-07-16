@@ -33,6 +33,7 @@ import type {
   Message,
   Ping,
   ReviewRequest,
+  RolloutState,
   Shipment,
   SlaTarget,
   TenantKeyRing,
@@ -99,6 +100,9 @@ import { DrService, type DrDrill } from './dr-service';
 import { AiTelemetryService } from './ai-telemetry-service';
 import { RetentionService } from './retention-service';
 import { LoadBoardService } from './load-board-service';
+import { ReleaseService } from './release-service';
+import { TenantProvisioningService, type PilotProvisioning } from './tenant-provisioning-service';
+import { LaunchReadinessService, type LaunchPosture } from './launch-readiness-service';
 import { MockKms } from './mock-kms';
 import type { RequestContext } from '@relaygrid/contracts';
 import type { ServiceDeps } from './service-context';
@@ -143,6 +147,9 @@ export interface Application {
   drService: DrService;
   aiTelemetryService: AiTelemetryService;
   retentionService: RetentionService;
+  releaseService: ReleaseService;
+  provisioningService: TenantProvisioningService;
+  launchReadinessService: LaunchReadinessService;
   /** Present only when a load-board provider is wired (Workstream G2.8). */
   loadBoardService?: LoadBoardService;
   ports: {
@@ -175,6 +182,8 @@ export interface Application {
     keyRings: MutableRepository<TenantKeyRing>;
     slaTargets: MutableRepository<SlaTarget>;
     drDrills: MutableRepository<DrDrill>;
+    rollouts: MutableRepository<RolloutState>;
+    provisionings: MutableRepository<PilotProvisioning>;
     events: EventBus;
     workflows: WorkflowClient;
     audit: AuditSink;
@@ -219,6 +228,16 @@ export interface BuildOptions {
   slaTargets?: MutableRepository<SlaTarget>;
   /** DR drill ledger (Phase G4). Durable in Postgres; in-memory otherwise. */
   drDrills?: MutableRepository<DrDrill>;
+  /** Progressive-delivery rollout ledger (Phase G5). Durable in Postgres. */
+  rollouts?: MutableRepository<RolloutState>;
+  /** Pilot-tenant backfill ledger (Phase G5). Durable in Postgres. */
+  provisionings?: MutableRepository<PilotProvisioning>;
+  /**
+   * Deployment posture snapshot the launch-readiness go/no-go reads (Phase G5).
+   * Supplied by the composition root from config; when absent, launch readiness
+   * assumes the dev shape (in-memory, mock-safe) so the default build still boots.
+   */
+  launchPosture?: LaunchPosture;
   /** Region this instance serves, used to label DR drills (Phase G4). */
   region?: string;
   /** Data-retention window in days (Phase G4). Defaults to ~7 years. */
@@ -298,6 +317,8 @@ export function buildApplication(options: BuildOptions = {}): Application {
   const keyRings = options.keyRings ?? new InMemoryStore<TenantKeyRing>();
   const slaTargets = options.slaTargets ?? new InMemoryStore<SlaTarget>();
   const drDrills = options.drDrills ?? new InMemoryStore<DrDrill>();
+  const rollouts = options.rollouts ?? new InMemoryStore<RolloutState>();
+  const provisionings = options.provisionings ?? new InMemoryStore<PilotProvisioning>();
   const kms = options.kms ?? new MockKms();
 
   const base: ServiceDeps = { events, workflows, audit, idempotency, ids, clock, logger };
@@ -425,6 +446,31 @@ export function buildApplication(options: BuildOptions = {}): Application {
     ...base,
     drivers,
     dataRetentionDays: options.dataRetentionDays ?? 2555,
+  });
+
+  // Phase G5 — launch readiness (progressive delivery, pilot backfill, go/no-go).
+  const releaseService = new ReleaseService({ ...base, rollouts });
+  const provisioningService = new TenantProvisioningService({
+    ...base,
+    provisionings,
+    carrierService,
+    loadService,
+  });
+  const launchReadinessService = new LaunchReadinessService({
+    ...base,
+    posture: options.launchPosture ?? {
+      environment: 'development',
+      authMode: 'mock',
+      repositoryBackend: 'memory',
+      eventBackend: 'memory',
+      workflowBackend: 'memory',
+      observabilityConfigured: false,
+      drTarget: { rpoMinutes: 5, rtoMinutes: 60, minHealthyRegions: 2 },
+    },
+    drService,
+    slaService,
+    releaseService,
+    provisioningService,
   });
 
   // Phase G4: business-KPI metrics + online AI signals fed from domain events, so
@@ -572,6 +618,9 @@ export function buildApplication(options: BuildOptions = {}): Application {
     drService,
     aiTelemetryService,
     retentionService,
+    releaseService,
+    provisioningService,
+    launchReadinessService,
     loadBoardService,
     ports: {
       pings,
@@ -603,6 +652,8 @@ export function buildApplication(options: BuildOptions = {}): Application {
       keyRings,
       slaTargets,
       drDrills,
+      rollouts,
+      provisionings,
       events,
       workflows,
       audit,

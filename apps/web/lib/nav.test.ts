@@ -24,6 +24,13 @@ describe('role-aware navigation (G3.1)', () => {
     expect(labels).toContain('Encryption keys');
   });
 
+  it('shows launch readiness to launch:read holders (ops manager) but not a dispatcher (G5)', () => {
+    expect(visibleNav(['operations_manager']).flatMap((s) => s.items.map((i) => i.label))).toContain('Launch readiness');
+    expect(visibleNav(['dispatcher']).flatMap((s) => s.items.map((i) => i.label))).not.toContain('Launch readiness');
+    expect(canAccessRoute(['operations_manager'], '/admin/launch')).toBe(true);
+    expect(canAccessRoute(['dispatcher'], '/admin/launch')).toBe(false);
+  });
+
   it('mirrors the API RBAC map for route access', () => {
     expect(canAccessRoute(['dispatcher'], '/broker/loads/abc')).toBe(true); // prefix match, loads:read
     expect(canAccessRoute(['driver'], '/compliance/fraud')).toBe(false); // driver lacks fraud:review

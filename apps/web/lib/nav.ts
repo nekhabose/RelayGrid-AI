@@ -66,6 +66,7 @@ export const NAV: NavSection[] = [
       { label: 'Encryption keys', href: '/admin/keys', permission: 'keys:manage' },
       { label: 'SLA & DR', href: '/admin/sla', permission: 'sla:read' },
       { label: 'Observability & SLO', href: '/admin/observability', permission: 'sla:read' },
+      { label: 'Launch readiness', href: '/admin/launch', permission: 'launch:read' },
       { label: 'Data retention', href: '/admin/retention', permission: 'compliance:erase' },
     ],
   },

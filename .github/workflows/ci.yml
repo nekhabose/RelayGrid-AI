@@ -72,6 +72,17 @@ jobs:
         # asserting reads < 300ms p95 and writes < 500ms p95.
         run: pnpm load:test
 
+      - name: Progressive-delivery rollback simulation (Phase G5)
+        # Drives the real domain rollout state machine through a healthy canary and a
+        # bad canary, asserting the bad one rolls back automatically (the tested
+        # rollback path the launch gate requires).
+        run: pnpm rollout:sim
+
+      - name: Security posture scan (Phase G5)
+        # Boots the real API and asserts the edge hardening over the wire — mock auth
+        # rejected in prod, forged/unsigned tokens 401, headers, rate limiting.
+        run: pnpm security:scan
+
       - name: Provision least-privilege app login role
         # RLS is only enforced against a NON-superuser role (migration 0003 makes
         # relaygrid_app; here we add a login member for the API to connect as).
@@ -102,6 +113,15 @@ jobs:
           kill $API_PID 2>/dev/null || true
           if [ $RC -ne 0 ]; then echo '--- api log ---'; cat /tmp/api.log; fi
           exit $RC
+
+      - name: Pilot UAT — full freight lifecycle on durable state (Phase G5 exit gate)
+        # Boots the API on the durable Postgres backend and drives a pilot tenant through
+        # backfill → launch go/no-go → cover a load → track → deliver → settle, asserting
+        # the launch-readiness decision reaches a full `go` on durable state.
+        env:
+          REPOSITORY_BACKEND: postgres
+          DATABASE_URL: postgres://relaygrid_api:relaygrid_api@localhost:5432/relaygrid
+        run: pnpm uat:pilot
 
       - name: Web UI end-to-end (Phase G3 exit gate — cover a load & decide a fraud case through the console)
         # Boots the API (in-memory) + the built Next.js console on private ports and
@@ -170,3 +190,14 @@ jobs:
           DEPLOY_WEBHOOK_URL: ${{ secrets.STAGING_DEPLOY_WEBHOOK_URL }}
           DEPLOY_TOKEN: ${{ secrets.STAGING_DEPLOY_TOKEN }}
         run: bash scripts/deploy-staging.sh
+      - name: Progressive rollout (canary, health-gated → auto-rollback) — Phase G5
+        # Shifts traffic to the released tag in weighted canary stages, gating each on
+        # the canary fleet's health; a breached gate rolls back automatically. A thin,
+        # platform-agnostic hook (like deploy-staging.sh) — wire CANARY_HEALTH_URL +
+        # DEPLOY_WEBHOOK_URL in the staging environment to arm it.
+        env:
+          IMAGE_TAG: ${{ github.ref_name }}
+          DEPLOY_WEBHOOK_URL: ${{ secrets.STAGING_DEPLOY_WEBHOOK_URL }}
+          DEPLOY_TOKEN: ${{ secrets.STAGING_DEPLOY_TOKEN }}
+          CANARY_HEALTH_URL: ${{ secrets.STAGING_CANARY_HEALTH_URL }}
+        run: bash scripts/deploy-progressive.sh

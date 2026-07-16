@@ -75,6 +75,20 @@ export async function composeApplication(config: ApiConfig): Promise<ComposedApp
     logger,
     region: config.resilience.region,
     dataRetentionDays: config.resilience.dataRetentionDays,
+    // Phase G5 — the deployment posture the launch-readiness go/no-go reads.
+    launchPosture: {
+      environment: config.nodeEnv,
+      authMode: config.auth.mode,
+      repositoryBackend: config.repositoryBackend,
+      eventBackend: config.eventBackend,
+      workflowBackend: config.workflowBackend,
+      observabilityConfigured: Boolean(config.observability.otlpEndpoint),
+      drTarget: {
+        rpoMinutes: config.resilience.rpoMinutes,
+        rtoMinutes: config.resilience.rtoMinutes,
+        minHealthyRegions: config.resilience.minHealthyRegions,
+      },
+    },
     ...ports,
   });
   return { app, health };

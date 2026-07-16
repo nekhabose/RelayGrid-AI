@@ -296,6 +296,30 @@ async function main() {
   const retHtml = await (await web('/admin/retention')).text();
   check('retention page SSR renders', retHtml.includes('Data retention'), '(retention page render)');
 
+  // --- Phase G5: launch readiness + progressive delivery through the console ---
+  // Pilot backfill through the BFF (idempotent).
+  const backfill = await rg('/v1/enterprise/launch/backfill', {
+    body: {
+      label: 'e2e-pilot',
+      carriers: [{ idempotencyKey: 'e2e:carrier:1', legalName: 'E2E Freight', mcNumber: '555555', equipmentTypes: ['dry_van'], operatingStates: ['IL', 'TX'], preferred: true }],
+    },
+  });
+  check('pilot backfill via BFF -> 201', backfill.status === 201 && backfill.data?.carriersCreated === 1, `(status ${backfill.status})`);
+  // Start a canary rollout and roll it back (the tested rollback path) through the BFF.
+  const rollout = await rg('/v1/enterprise/launch/rollouts', {
+    body: { strategy: 'canary', fromVersion: 'v1.0.0', toVersion: 'v1.1.0' },
+  });
+  check('rollout started via BFF -> 201', rollout.status === 201 && Boolean(rollout.data?.id), `(status ${rollout.status})`);
+  const step = await rg(`/v1/enterprise/launch/rollouts/${rollout.data?.id}/steps`, {
+    body: { requestCount: 200, errorRate: 0.4, p95LatencyMs: 120 },
+  });
+  check('bad canary rolls back via BFF', step.status === 200 && step.data?.status === 'rolled_back', `(status ${step.data?.status})`);
+  // Go/no-go and the launch page SSR.
+  const readiness = await rg('/v1/enterprise/launch/readiness');
+  check('launch readiness has no blockers', readiness.status === 200 && Array.isArray(readiness.data?.blockers) && readiness.data.blockers.length === 0, `(decision ${readiness.data?.decision})`);
+  const launchHtml = await (await web('/admin/launch')).text();
+  check('launch readiness page SSR renders', launchHtml.includes('Launch readiness'), '(launch page render)');
+
   console.log('-------------------------------------------');
   console.log(`PASS=${PASS} FAIL=${FAIL}`);
 }

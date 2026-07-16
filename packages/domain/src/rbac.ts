@@ -57,6 +57,10 @@ const GRANTS: Record<Role, Permission[]> = {
     'sla:read',
     'edi:process',
     'compliance:erase',
+    // Phase G5 — launch readiness: the org owner owns go/no-go, rollout, and pilot backfill.
+    'launch:read',
+    'deploy:manage',
+    'tenants:provision',
     ...FREIGHT_OPS,
     'ping:create',
     'ping:read',
@@ -82,6 +86,10 @@ const GRANTS: Record<Role, Permission[]> = {
     'sla:read',
     'edi:process',
     'compliance:erase',
+    // Phase G5 — launch readiness: admins run the cutover (rollout + backfill + go/no-go).
+    'launch:read',
+    'deploy:manage',
+    'tenants:provision',
     ...FREIGHT_OPS,
     'ping:create',
     'ping:read',
@@ -100,6 +108,8 @@ const GRANTS: Record<Role, Permission[]> = {
     'messaging:manage',
     // Phase 5 — ops managers read enterprise SLA / DR posture.
     'sla:read',
+    // Phase G5 — ops managers read the launch-readiness posture (no cutover control).
+    'launch:read',
     ...FREIGHT_OPS,
     'ping:create',
     'ping:read',
@@ -166,7 +176,7 @@ const GRANTS: Record<Role, Permission[]> = {
     'ping:create',
     'ping:read',
   ],
-  platform_support: ['loads:read', 'tracking:read', 'sla:read', 'ping:read'],
+  platform_support: ['loads:read', 'tracking:read', 'sla:read', 'launch:read', 'ping:read'],
   platform_administrator: [
     'rates:view',
     'rates:edit',
@@ -193,6 +203,10 @@ const GRANTS: Record<Role, Permission[]> = {
     'sla:read',
     'edi:process',
     'compliance:erase',
+    // Phase G5 — platform administrators hold the full launch-readiness surface.
+    'launch:read',
+    'deploy:manage',
+    'tenants:provision',
     ...FREIGHT_OPS,
     'ping:create',
     'ping:read',

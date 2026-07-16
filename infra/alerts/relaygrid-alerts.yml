@@ -1,0 +1,75 @@
+# RelayGrid AI — Prometheus alerting rules (Phase G5).
+#
+# These mirror packages/domain/src/alerting.ts (DEFAULT_ALERT_RULES) — the same
+# thresholds the pure `evaluateAlerts` uses so a headless test can prove a breach
+# pages without a monitoring stack. Metric names match the `/metrics` registry
+# exported by packages/observability (Phase G4). Each rule's runbook annotation
+# points at an anchor in RUNBOOKS.md.
+#
+# Load into Prometheus:  rule_files: ['relaygrid-alerts.yml']
+
+groups:
+  - name: relaygrid-slo
+    rules:
+      - alert: ApiErrorRateHigh
+        expr: |
+          sum(rate(relaygrid_http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(relaygrid_http_requests_total[5m])), 1) > 0.05
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: 'API error rate above 5% — user-facing failures'
+          runbook: 'RUNBOOKS.md#high-error-rate'
+
+      - alert: ApiLatencySloBreach
+        expr: histogram_quantile(0.95, sum(rate(relaygrid_http_request_duration_ms_bucket[5m])) by (le)) > 500
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: 'API p95 latency above the 500ms §34.2 write SLO'
+          runbook: 'RUNBOOKS.md#latency-slo-breach'
+
+      - alert: DatabaseUnreachable
+        expr: relaygrid_db_up < 1
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: 'Database readiness probe failing — instance should be drained'
+          runbook: 'RUNBOOKS.md#database-unreachable'
+
+  - name: relaygrid-eventing
+    rules:
+      - alert: OutboxBacklogGrowing
+        expr: relaygrid_outbox_pending > 1000
+        for: 10m
+        labels: { severity: warn }
+        annotations:
+          summary: 'Transactional outbox backlog above 1000 — relay may be stalled'
+          runbook: 'RUNBOOKS.md#outbox-backlog'
+
+      - alert: OutboxDeadLetters
+        expr: increase(relaygrid_outbox_dead_letters_total[15m]) > 0
+        labels: { severity: warn }
+        annotations:
+          summary: 'Poison events dead-lettered from the outbox relay'
+          runbook: 'RUNBOOKS.md#outbox-dead-letters'
+
+  - name: relaygrid-business
+    rules:
+      - alert: AiHallucinationRateHigh
+        expr: |
+          sum(rate(relaygrid_ai_schema_failures_total[15m]))
+            / clamp_min(sum(rate(relaygrid_ai_completions_total[15m])), 1) > 0.1
+        for: 15m
+        labels: { severity: warn }
+        annotations:
+          summary: 'AI structured-output failure rate above 10% — model/provider degraded'
+          runbook: 'RUNBOOKS.md#ai-degraded'
+
+      - alert: FraudBlockSpike
+        expr: sum(rate(relaygrid_fraud_blocks_total[1m])) * 60 > 20
+        for: 5m
+        labels: { severity: warn }
+        annotations:
+          summary: 'Fraud blocks spiking — possible attack or upstream feed error'
+          runbook: 'RUNBOOKS.md#fraud-spike'

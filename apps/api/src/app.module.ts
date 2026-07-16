@@ -40,6 +40,7 @@ import { KeysController } from './enterprise/keys.controller';
 import { SlaController } from './enterprise/sla.controller';
 import { AiTelemetryController } from './enterprise/ai-telemetry.controller';
 import { ComplianceController } from './enterprise/compliance.controller';
+import { LaunchController } from './enterprise/launch.controller';
 
 @Module({})
 export class AppModule {
@@ -78,6 +79,7 @@ export class AppModule {
         SlaController,
         AiTelemetryController,
         ComplianceController,
+        LaunchController,
         DashboardController,
       ],
       providers: [
