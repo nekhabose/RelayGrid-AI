@@ -360,6 +360,9 @@ export function buildApplication(options: BuildOptions = {}): Application {
     loads,
     telephony: options.telephony,
     messagingFrom: options.messagingFrom,
+    sms: options.sms,
+    emailProvider: options.emailProvider,
+    emailFrom: options.emailFrom,
   });
 
   // Phase 2 services.

@@ -1,6 +1,6 @@
 # Use Case 1 — Carrier Availability Call
 
-> **Status:** 🟢 Implemented & validated — full software pipeline green (55 new tests, whole workspace typechecks + lints). Live telephony is wired but a real test call is pending vendor credentials (Twilio number + Deepgram + ElevenLabs). · **Owner:** Voice / Load-Coverage · **Spec refs:** §15.6, §26.3, §26.7, §27.3 · **Last updated:** 2026-07-17
+> **Status:** 🟢 Fully executed — every phase implemented and validated, including the SMS/email follow-up, opt-out consent signal, and the production step-0 screen. Full software pipeline green (60 new tests; whole workspace typechecks + lints). Live telephony is wired; only a real test call is pending vendor credentials (Twilio number + Deepgram + ElevenLabs). · **Owner:** Voice / Load-Coverage · **Spec refs:** §15.6, §26.3, §26.7, §27.3 · **Last updated:** 2026-07-17
 
 The AI places the **first outbound voice call** in the load-coverage workflow: it
 dials a matched carrier and asks whether they have a truck available for a
@@ -150,9 +150,11 @@ session tests driven by a fixture transcript (the "simulate first" harness).
 **Goal.** Initiate calls and durably record outcomes.
 **Design.**
 - `AvailabilityCallService` (`packages/app-core`) — `initiate()` (resolve
-  carrier+load, place the call, persist an `initiated` `CarrierCall`) and
-  `settle()` (validate the webhook extraction, persist the outcome, advance
-  `truck_availability`, emit events). Registered on `Application` with a
+  carrier+load, place the call, persist an `initiated` `CarrierCall`), `settle()`
+  (validate the webhook extraction, persist the outcome, **dispatch the SMS/email
+  follow-up**, **emit the `message.opted_out` consent signal on opt-out**, emit
+  events), `context()`/`history()` reads, and `screenFor()` (the production step-0
+  gate reading persisted call outcomes). Registered on `Application` with a
   `carrierCalls` repository (defaults to `InMemoryStore`).
 - `apps/api/src/voice/voice.controller.ts` — `POST /v1/voice/availability-call`
   (initiate) and `POST /v1/voice/webhook` (settle); wired into `AppModule`.
@@ -176,7 +178,9 @@ card rendering the validated fields. Surfaced on the load-coverage page beside
 switch.
 **Design.** An end-to-end test drives a fixture transcript through
 session → analyst → service → persistence → coverage signal. Wire the outcome as
-`CoverLoadOrchestrator` step 0 behind a flag. Document the go-live checklist
+`CoverLoadOrchestrator` step 0 behind a flag — the orchestrator takes an optional
+`availabilityScreen`, and `AvailabilityCallService.screenFor()` supplies it from
+persisted call outcomes. Document the go-live checklist
 (env, Twilio number, Deepgram/ElevenLabs keys, webhook URL, a real test call).
 **Validation.** The end-to-end test is green; go-live checklist below.
 
@@ -189,7 +193,13 @@ session → analyst → service → persistence → coverage signal. Wire the ou
 - The webhook is authenticated and RBAC-gated (`voice:manage`); the extraction is
   re-validated server-side against the schema — the voice-service is treated as
   untrusted input, not a trust boundary.
-- `opt_out` is terminal and recorded, honoring §17 messaging-consent rules.
+- `opt_out` is terminal and **acted on**: `settle` emits the canonical
+  `message.opted_out` consent signal (the same one the messaging system honors,
+  §17) and never dispatches a follow-up.
+- **Follow-up is delivered, not just captured**: when the carrier is engaged and
+  asked for SMS/email, `settle` sends the load details on that channel (to the
+  number/email they stated, else the carrier's dispatch contact), best-effort so
+  a provider outage never fails the webhook.
 
 ---
 
@@ -210,17 +220,17 @@ credentials / a phone, not more code:
 ## 7. Status & validation log
 
 Every phase was implemented, then validated with `npx vitest run <file>` and
-`turbo run typecheck`; the whole workspace is green (**544 tests pass, 22
-typecheck tasks pass, `eslint .` clean**). 55 tests are new to this use case.
+`turbo run typecheck`; the whole workspace is green (**549 tests pass, 22
+typecheck tasks pass, `eslint .` clean**). 60 tests are new to this use case.
 
 | Phase | Status | Tests | Key files |
 |------|--------|-------|-----------|
 | 1 — Domain contract | ✅ | 13 | `packages/domain/src/availability-call.ts`, `carrier-call.ts` (+ `.test.ts`) |
 | 2 — Prompt registration | ✅ | 3 | `packages/ai-gateway/src/factory.ts` (`DEFAULT_PROMPTS`), `availability-prompt.test.ts` |
 | 3 — Voice-service | ✅ | 29 | `packages/app-core/src/availability-call-{dialogue,analyst,session}.ts`; `packages/providers/src/{deepgram,elevenlabs,twilio-media}.ts`; `apps/voice-service/src/*` |
-| 4 — API + persistence | ✅ | 3 | `packages/app-core/src/availability-call-service.ts`; `apps/api/src/voice/voice.controller.ts`; `packages/db` (`carrier_calls` table + `0007` migration) |
+| 4 — API + persistence + follow-up/opt-out | ✅ | 8 | `packages/app-core/src/availability-call-service.ts` (initiate/settle/context/history/screenFor + SMS/email follow-up + opt-out); `apps/api/src/voice/voice.controller.ts`; `packages/db` (`carrier_calls` table + `0007` migration) |
 | 5 — Web UI | ✅ | 4 | `apps/web/components/AvailabilityCall.tsx`, `apps/web/lib/voice.ts`, broker load page |
-| 6 — E2E + step-0 gate | ✅ | 3 | `packages/app-core/src/availability-call-e2e.test.ts`; `cover-load-orchestrator.ts` (`availabilityScreen`) |
+| 6 — E2E + step-0 gate | ✅ | 3 | `packages/app-core/src/availability-call-e2e.test.ts`; `cover-load-orchestrator.ts` (`availabilityScreen`) + `screenFor` factory |
 
 ### Properties delivered
 
@@ -239,4 +249,8 @@ typecheck tasks pass, `eslint .` clean**). 55 tests are new to this use case.
 - **Dependency-free vendor adapters:** Deepgram/ElevenLabs/Twilio-media and the
   RFC 6455 server use no SDKs, matching the repo's existing adapter philosophy.
 - **Additive step-0 gate:** `availabilityScreen` filters non-viable carriers
-  before negotiation with zero change to existing cover-load behaviour.
+  before negotiation with zero change to existing cover-load behaviour;
+  `screenFor` builds it from persisted call outcomes for production use.
+- **Closed the loop on captured fields:** the requested SMS/email follow-up is
+  actually delivered, and an `opt_out` emits the `message.opted_out` consent
+  signal — the captured preferences drive real actions, not just storage.

@@ -11,7 +11,7 @@ import {
   type CoverageSignal,
   type Load,
 } from '@relaygrid/domain';
-import type { TelephonyProvider } from '@relaygrid/providers';
+import type { EmailProvider, SmsProvider, TelephonyProvider } from '@relaygrid/providers';
 import { buildEnvelope } from '@relaygrid/events';
 import { withSpan } from '@relaygrid/observability';
 import { authorize } from './authorize';
@@ -34,8 +34,14 @@ export interface AvailabilityCallServiceDeps extends ServiceDeps {
   loads: MutableRepository<Load>;
   /** Present only when Twilio is wired; absent → the call is recorded, not dialed. */
   telephony?: TelephonyProvider;
-  /** The `From` number for outbound calls (Twilio). */
+  /** The `From` number for outbound calls + SMS follow-ups (Twilio). */
   messagingFrom?: string;
+  /** Sends the load-detail follow-up when the carrier asks for it by SMS. */
+  sms?: SmsProvider;
+  /** Sends the load-detail follow-up when the carrier asks for it by email. */
+  emailProvider?: EmailProvider;
+  /** The `From` address for email follow-ups. */
+  emailFrom?: string;
 }
 
 export interface InitiateCallInput {
@@ -62,6 +68,8 @@ export interface SettleCallResult {
   callId: string;
   outcome: AvailabilityCallExtraction['outcome'];
   signal: CoverageSignal;
+  /** True when a load-detail follow-up was dispatched (SMS/email). */
+  followUpSent: boolean;
 }
 
 /** Humanize an equipment code for speech, e.g. `dry_van` → `dry van`. */
@@ -70,9 +78,17 @@ function equipmentLabel(equipment: string): string {
 }
 
 /** Resolve the best phone to dial: the dispatch contact, else the first with a number. */
-function dispatchPhone(carrier: Carrier): string | null {
+function dispatchPhone(carrier: Carrier | undefined): string | null {
+  if (!carrier) return null;
   const dispatch = carrier.contacts.find((c) => c.role === 'dispatch' && c.phone);
   return (dispatch ?? carrier.contacts.find((c) => c.phone))?.phone ?? null;
+}
+
+/** Resolve the best email for a follow-up: the dispatch contact, else the first with one. */
+function dispatchEmail(carrier: Carrier | undefined): string | null {
+  if (!carrier) return null;
+  const dispatch = carrier.contacts.find((c) => c.role === 'dispatch' && c.email);
+  return (dispatch ?? carrier.contacts.find((c) => c.email))?.email ?? null;
 }
 
 export class AvailabilityCallService {
@@ -187,16 +203,163 @@ export class AvailabilityCallService {
           },
         }),
       );
+
+      const carrier = await this.deps.carriers.findById(ctx, call.carrierId);
+
+      // Honor an opt-out (§17): emit the canonical consent signal so downstream
+      // messaging suppresses this contact. Terminal — never follow up.
+      if (signal.optedOut) {
+        await this.recordOptOut(ctx, call, carrier, extraction.followUpContact);
+      }
+
+      // Deliver the load details on the channel the carrier asked for.
+      let followUpSent = false;
+      if (!signal.optedOut) {
+        followUpSent = await this.sendFollowUp(ctx, call, carrier, extraction);
+      }
+
       await audit(this.deps, ctx, {
         action: 'voice.availability_call.settle',
         resourceType: 'carrier_call',
         resourceId: call.id,
         outcome: 'success',
-        metadata: { outcome: extraction.outcome, viable: signal.viable },
+        metadata: { outcome: extraction.outcome, viable: signal.viable, followUpSent },
       });
 
-      return { callId: call.id, outcome: extraction.outcome, signal };
+      return { callId: call.id, outcome: extraction.outcome, signal, followUpSent };
     });
+  }
+
+  /**
+   * Send the load-detail follow-up on the channel the carrier requested (§17).
+   * Only fires for a carrier who is still engaged (interested / callback) and
+   * gave, or has on file, a usable address. Best-effort: a provider failure is
+   * logged and never fails the webhook settle.
+   */
+  private async sendFollowUp(
+    ctx: RequestContext,
+    call: CarrierCall,
+    carrier: Carrier | null,
+    extraction: AvailabilityCallExtraction,
+  ): Promise<boolean> {
+    const channel = extraction.followUpChannel;
+    const engaged = extraction.outcome === 'interested' || extraction.outcome === 'callback_requested';
+    if (!engaged || (channel !== 'sms' && channel !== 'email')) return false;
+
+    const load = await this.deps.loads.findById(ctx, call.loadId);
+    if (!load) return false;
+
+    try {
+      if (channel === 'sms' && this.deps.sms && this.deps.messagingFrom) {
+        const to = extraction.followUpContact ?? dispatchPhone(carrier ?? undefined);
+        if (!to) return false;
+        await this.deps.sms.send({
+          to,
+          from: this.deps.messagingFrom,
+          body: this.smsBody(load),
+          correlationId: call.correlationId,
+        });
+        await this.publishFollowUp(ctx, call, 'sms');
+        return true;
+      }
+      if (channel === 'email' && this.deps.emailProvider && this.deps.emailFrom) {
+        const to = extraction.followUpContact ?? dispatchEmail(carrier ?? undefined);
+        if (!to) return false;
+        await this.deps.emailProvider.send({
+          to,
+          from: this.deps.emailFrom,
+          subject: `RelayGrid load ${load.reference} — ${load.pickup.city} to ${load.delivery.city}`,
+          body: this.emailBody(load),
+          correlationId: call.correlationId,
+        });
+        await this.publishFollowUp(ctx, call, 'email');
+        return true;
+      }
+    } catch (err) {
+      this.deps.logger.warn('availability-call follow-up failed', {
+        callId: call.id,
+        channel,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return false;
+  }
+
+  private async publishFollowUp(ctx: RequestContext, call: CarrierCall, channel: 'sms' | 'email'): Promise<void> {
+    await this.deps.events.publish(
+      buildEnvelope(this.deps.ids, this.deps.clock, {
+        ctx,
+        type: channel === 'sms' ? 'message.sent' : 'email.sent',
+        aggregateId: call.id,
+        aggregateType: 'carrier_call',
+        payload: { loadId: call.loadId, carrierId: call.carrierId, channel, kind: 'availability_followup' },
+      }),
+    );
+  }
+
+  private async recordOptOut(
+    ctx: RequestContext,
+    call: CarrierCall,
+    carrier: Carrier | null,
+    statedContact: string | null,
+  ): Promise<void> {
+    const contact = statedContact ?? dispatchPhone(carrier ?? undefined) ?? call.carrierId;
+    await this.deps.events.publish(
+      buildEnvelope(this.deps.ids, this.deps.clock, {
+        ctx,
+        type: 'message.opted_out',
+        aggregateId: call.id,
+        aggregateType: 'carrier_call',
+        payload: { carrierId: call.carrierId, contact, source: 'voice' },
+      }),
+    );
+    await audit(this.deps, ctx, {
+      action: 'voice.availability_call.opt_out',
+      resourceType: 'carrier_call',
+      resourceId: call.id,
+      outcome: 'success',
+      metadata: { carrierId: call.carrierId },
+    });
+  }
+
+  private smsBody(load: Load): string {
+    return (
+      `RelayGrid load ${load.reference}: ${equipmentLabel(load.equipment)} ` +
+      `${load.pickup.city}, ${load.pickup.state} → ${load.delivery.city}, ${load.delivery.state}, ` +
+      `pickup ${load.pickup.windowStart.slice(0, 10)}. Reply YES to confirm or STOP to opt out.`
+    );
+  }
+
+  private emailBody(load: Load): string {
+    return [
+      `Thanks for taking our call. Here are the details for load ${load.reference}:`,
+      '',
+      `Equipment: ${equipmentLabel(load.equipment)}`,
+      `Lane: ${load.pickup.city}, ${load.pickup.state} → ${load.delivery.city}, ${load.delivery.state}`,
+      `Pickup window: ${load.pickup.windowStart} — ${load.pickup.windowEnd}`,
+      `Delivery window: ${load.delivery.windowStart} — ${load.delivery.windowEnd}`,
+      `Commodity: ${load.commodity} (${load.weightLbs.toLocaleString()} lbs)`,
+      '',
+      'Reply to this email to confirm and we will send a rate confirmation.',
+    ].join('\n');
+  }
+
+  /**
+   * Production step-0 screen for `CoverLoadOrchestrator.availabilityScreen`: the
+   * coverage signal from this carrier's most recent completed availability call
+   * for the load, or null if none exists yet. Lets cover-load skip carriers who
+   * already declined without any synchronous telephony.
+   */
+  async screenFor(
+    ctx: RequestContext,
+    input: { carrierId: string; loadId: string },
+  ): Promise<CoverageSignal | null> {
+    authorize(ctx, 'voice:manage', ctx.tenantId);
+    const all = await this.deps.carrierCalls.list(ctx);
+    const latest = all
+      .filter((c) => c.loadId === input.loadId && c.carrierId === input.carrierId && c.extraction)
+      .sort((a, b) => (b.completedAt ?? '').localeCompare(a.completedAt ?? ''))[0];
+    return latest?.extraction ? reduceToCoverageSignal(latest.extraction) : null;
   }
 
   /** Every call placed for a load, newest first — the console's history view. */
