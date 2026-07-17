@@ -14,7 +14,7 @@ const COOKIE = process.env.WEB_SESSION_COOKIE ?? 'rg_session';
 // Routes reachable without a session. `/api/*` is excluded from the matcher
 // entirely (route handlers own their own auth and return JSON status codes, never
 // a redirect), so only the page routes need listing here.
-const PUBLIC_PREFIXES = ['/login'];
+const PUBLIC_PREFIXES = ['/login', '/experience'];
 
 export function middleware(req: NextRequest): NextResponse {
   const { pathname } = req.nextUrl;
