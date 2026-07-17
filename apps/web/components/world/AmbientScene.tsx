@@ -12,7 +12,7 @@ import {
   ShaderMaterial,
   Vector3,
 } from 'three';
-import type { FogExp2, Group, Mesh, MeshStandardMaterial, PointLight } from 'three';
+import type { FogExp2, Group, MeshStandardMaterial, PointLight } from 'three';
 import { mulberry32, rand } from '../experience/lib/prng';
 import { Effects } from '../experience/scene/Effects';
 import { world } from './store';

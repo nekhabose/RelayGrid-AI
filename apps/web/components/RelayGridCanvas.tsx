@@ -144,7 +144,6 @@ function compile(gl: WebGLRenderingContext, type: number, src: string): WebGLSha
   gl.shaderSource(sh, src);
   gl.compileShader(sh);
   if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-    // eslint-disable-next-line no-console
     console.warn('RelayGridCanvas: shader compile failed', gl.getShaderInfoLog(sh));
     gl.deleteShader(sh);
     return null;
@@ -191,7 +190,6 @@ export function RelayGridCanvas() {
       gl!.deleteShader(vs);
       gl!.deleteShader(fs);
       if (!gl!.getProgramParameter(prog, gl!.LINK_STATUS)) {
-        // eslint-disable-next-line no-console
         console.warn('RelayGridCanvas: program link failed', gl!.getProgramInfoLog(prog));
         return false;
       }

@@ -35,7 +35,7 @@ export function buildNetwork(seed = 1337): RelayGraph {
     // Scatter across a wide, receding plate with a hole kept clear around the
     // core (0,·,−6) so the hero object reads cleanly.
     let x = rand(rng, -15, 15);
-    let z = rand(rng, -24, 5);
+    const z = rand(rng, -24, 5);
     const distToCore = Math.hypot(x - 0, z - -6);
     if (distToCore < 2.6) {
       x += x >= 0 ? 2.6 : -2.6;
