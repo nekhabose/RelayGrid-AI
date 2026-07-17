@@ -188,6 +188,36 @@ export const truckAvailability = pgTable(
   (t) => ({ tenantIdx: index('availability_tenant_idx').on(t.tenantId) }),
 );
 
+/**
+ * Carrier voice calls (use case 1, spec §15). Durable record of each outbound
+ * availability call and its schema-validated extraction. Runtime persistence is
+ * the document-store shape (see migrations/0007); these typed columns document
+ * the queryable projection.
+ */
+export const carrierCalls = pgTable(
+  'carrier_calls',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    tenantId: uuid('tenant_id').notNull(),
+    loadId: uuid('load_id').notNull(),
+    carrierId: uuid('carrier_id').notNull(),
+    availabilityId: uuid('availability_id'),
+    purpose: text('purpose').notNull().default('availability'),
+    status: text('status').notNull().default('initiated'),
+    correlationId: text('correlation_id').notNull(),
+    providerCallId: text('provider_call_id'),
+    outcome: text('outcome'),
+    extraction: jsonb('extraction'),
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+    version: integer('version').notNull().default(1),
+  },
+  (t) => ({
+    tenantIdx: index('carrier_calls_tenant_idx').on(t.tenantId),
+    correlationIdx: index('carrier_calls_correlation_idx').on(t.tenantId, t.correlationId),
+  }),
+);
+
 /** Bookings carry the double-booking guarantee: unique per (tenant, truck). */
 export const bookings = pgTable(
   'bookings',

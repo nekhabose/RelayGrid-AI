@@ -82,6 +82,27 @@ importers:
         specifier: ^4.17.21
         version: 4.17.25
 
+  apps/voice-service:
+    dependencies:
+      '@relaygrid/ai-gateway':
+        specifier: workspace:*
+        version: link:../../packages/ai-gateway
+      '@relaygrid/app-core':
+        specifier: workspace:*
+        version: link:../../packages/app-core
+      '@relaygrid/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@relaygrid/domain':
+        specifier: workspace:*
+        version: link:../../packages/domain
+      '@relaygrid/observability':
+        specifier: workspace:*
+        version: link:../../packages/observability
+      '@relaygrid/providers':
+        specifier: workspace:*
+        version: link:../../packages/providers
+
   apps/web:
     dependencies:
       '@react-three/drei':

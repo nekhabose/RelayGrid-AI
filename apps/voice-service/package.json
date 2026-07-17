@@ -1,0 +1,21 @@
+{
+  "name": "@relaygrid/voice-service",
+  "version": "0.0.0",
+  "private": true,
+  "type": "commonjs",
+  "main": "dist/server.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/server.js",
+    "dev": "tsx watch src/server.ts"
+  },
+  "dependencies": {
+    "@relaygrid/ai-gateway": "workspace:*",
+    "@relaygrid/app-core": "workspace:*",
+    "@relaygrid/contracts": "workspace:*",
+    "@relaygrid/domain": "workspace:*",
+    "@relaygrid/observability": "workspace:*",
+    "@relaygrid/providers": "workspace:*"
+  }
+}

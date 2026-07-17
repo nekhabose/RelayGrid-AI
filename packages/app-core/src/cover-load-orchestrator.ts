@@ -5,6 +5,7 @@ import {
   type BrokerConfig,
   type BusinessHours,
   type CampaignState,
+  type CoverageSignal,
   type EscalationTrigger,
   type Load,
   type MatchResult,
@@ -42,6 +43,18 @@ export interface CarrierResponder {
 
 export interface CoverLoadOptions {
   responder: CarrierResponder;
+  /**
+   * Optional use-case-1 pre-screen (step 0): given a matched carrier, place the
+   * availability call and return its coverage signal. When supplied, a carrier
+   * whose signal is non-viable (not interested / no truck / no answer) is skipped
+   * before any rate negotiation, so negotiation only ever runs against carriers
+   * who confirmed live capacity. Omitted → the flow behaves exactly as before.
+   */
+  availabilityScreen?: (input: {
+    carrierId: string;
+    loadId: string;
+    availabilityId: string;
+  }) => Promise<CoverageSignal | null> | CoverageSignal | null;
   brokerName?: string;
   businessHours?: BusinessHours;
   maxCounters?: number;
@@ -149,6 +162,19 @@ export class CoverLoadOrchestrator {
         campaign.negotiatingAvailabilities.add(match.availabilityId);
         campaign.attempts += 1;
         contacted += 1;
+
+        // Step 0 (use case 1): screen for live availability before negotiating.
+        if (effective.availabilityScreen) {
+          const signal = await effective.availabilityScreen({
+            carrierId: match.carrierId,
+            loadId,
+            availabilityId: match.availabilityId,
+          });
+          if (signal && !signal.viable) {
+            campaign.negotiatingAvailabilities.delete(match.availabilityId);
+            continue; // not interested / no truck / no answer — never negotiate.
+          }
+        }
 
         const outcome = await this.negotiateAndBook(ctx, load, match, effective, escalations);
         campaign.negotiatingAvailabilities.delete(match.availabilityId);

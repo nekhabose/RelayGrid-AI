@@ -162,3 +162,33 @@ export interface TelematicsProvider extends Healthful {
   /** Poll current positions for the given external shipment/tracking refs. */
   positions(refs: string[]): Promise<TelematicsPosition[]>;
 }
+
+// ---- Voice: speech-to-text (spec §15 — carrier availability/negotiation calls) ----
+export interface TranscriptionResult {
+  transcript: string;
+  /** Vendor confidence 0..1 when reported, else null. */
+  confidence: number | null;
+}
+export interface SpeechToText extends Healthful {
+  /**
+   * Transcribe a chunk/utterance of caller audio. `encoding`/`sampleRateHz`
+   * describe the bytes (Twilio media is `mulaw` @ 8000 Hz).
+   */
+  transcribe(
+    audio: Buffer,
+    opts?: { encoding?: string; sampleRateHz?: number },
+  ): Promise<TranscriptionResult>;
+}
+
+// ---- Voice: text-to-speech ----
+export interface Speech {
+  audio: Buffer;
+  contentType: string;
+}
+export interface TextToSpeech extends Healthful {
+  /**
+   * Synthesize speech for one agent line. `format` selects the wire encoding —
+   * request `ulaw_8000` to stream straight back over the Twilio media socket.
+   */
+  synthesize(text: string, opts?: { voiceId?: string; format?: string }): Promise<Speech>;
+}

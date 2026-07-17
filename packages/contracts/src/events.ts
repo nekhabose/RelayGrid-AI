@@ -56,6 +56,9 @@ export const EVENT_TYPES = [
   'message.delivery_updated',
   'recommendation.generated',
   'offer.sent',
+  // Use case 1 — carrier availability voice call
+  'carrier_call.initiated',
+  'carrier_call.completed',
   'appointment.requested',
   'appointment.confirmed',
   'appointment.rescheduled',

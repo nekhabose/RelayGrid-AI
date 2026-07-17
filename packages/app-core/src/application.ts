@@ -14,6 +14,7 @@ import type {
   Appointment,
   BrokerConfig,
   Carrier,
+  CarrierCall,
   CarrierOffer,
   CarrierPreference,
   CarrierRelationship,
@@ -77,6 +78,7 @@ import { BrokerConfigService } from './broker-config-service';
 import { ReviewService } from './review-service';
 import { OutreachService } from './outreach-service';
 import { CoverLoadOrchestrator } from './cover-load-orchestrator';
+import { AvailabilityCallService } from './availability-call-service';
 import { IntegrationService } from './integration-service';
 import { TmsSyncService, type TmsLink } from './tms-sync-service';
 import { TrackingService } from './tracking-service';
@@ -125,6 +127,8 @@ export interface Application {
   reviewService: ReviewService;
   outreachService: OutreachService;
   coverLoad: CoverLoadOrchestrator;
+  /** Use case 1 — carrier availability voice call (initiate / context / settle). */
+  availabilityCallService: AvailabilityCallService;
   integrationService: IntegrationService;
   tmsSyncService: TmsSyncService;
   trackingService: TrackingService;
@@ -156,6 +160,7 @@ export interface Application {
     pings: Repository<Ping>;
     loads: MutableRepository<Load>;
     carriers: MutableRepository<Carrier>;
+    carrierCalls: MutableRepository<CarrierCall>;
     availability: MutableRepository<TruckAvailability>;
     brokerConfigs: MutableRepository<BrokerConfig>;
     reviews: MutableRepository<ReviewRequest>;
@@ -201,6 +206,7 @@ export interface BuildOptions {
   pings?: Repository<Ping>;
   loads?: MutableRepository<Load>;
   carriers?: MutableRepository<Carrier>;
+  carrierCalls?: MutableRepository<CarrierCall>;
   availability?: MutableRepository<TruckAvailability>;
   brokerConfigs?: MutableRepository<BrokerConfig>;
   reviews?: MutableRepository<ReviewRequest>;
@@ -291,6 +297,7 @@ export function buildApplication(options: BuildOptions = {}): Application {
   const pings = options.pings ?? new InMemoryRepository<Ping>();
   const loads = options.loads ?? new InMemoryStore<Load>();
   const carriers = options.carriers ?? new InMemoryStore<Carrier>();
+  const carrierCalls = options.carrierCalls ?? new InMemoryStore<CarrierCall>();
   const availability = options.availability ?? new InMemoryStore<TruckAvailability>();
   const brokerConfigs = options.brokerConfigs ?? new InMemoryStore<BrokerConfig>();
   const reviews = options.reviews ?? new InMemoryStore<ReviewRequest>();
@@ -342,6 +349,17 @@ export function buildApplication(options: BuildOptions = {}): Application {
     outreachService,
     reviewService,
     brokerConfigs,
+  });
+  // Use case 1 — carrier availability voice call. Telephony is optional: when
+  // Twilio is unwired the call is recorded but not dialed, so the flow is fully
+  // testable without a phone.
+  const availabilityCallService = new AvailabilityCallService({
+    ...base,
+    carrierCalls,
+    carriers,
+    loads,
+    telephony: options.telephony,
+    messagingFrom: options.messagingFrom,
   });
 
   // Phase 2 services.
@@ -596,6 +614,7 @@ export function buildApplication(options: BuildOptions = {}): Application {
     reviewService,
     outreachService,
     coverLoad,
+    availabilityCallService,
     integrationService,
     tmsSyncService,
     trackingService,
@@ -626,6 +645,7 @@ export function buildApplication(options: BuildOptions = {}): Application {
       pings,
       loads,
       carriers,
+      carrierCalls,
       availability,
       brokerConfigs,
       reviews,

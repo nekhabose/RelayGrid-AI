@@ -57,6 +57,21 @@ export const DEFAULT_PROMPTS: PromptVersion[] = [
     deployedAt: '2026-07-15T00:00:00.000Z',
     rollbackVersion: null,
   },
+  {
+    // Use case 1 — the first (availability) voice call in load coverage. A
+    // separate prompt from `voice.call.extract` (negotiation): it extracts
+    // interest + live capacity, never a rate.
+    promptId: 'voice.call.availability',
+    version: 1,
+    owner: 'voice',
+    purpose: 'Extract the schema-validated outcome of a carrier availability call.',
+    model: 'default',
+    temperature: 0,
+    toolSet: [],
+    evaluationScore: 1,
+    deployedAt: '2026-07-17T00:00:00.000Z',
+    rollbackVersion: null,
+  },
 ];
 
 export function defaultPromptRegistry(): PromptRegistry {

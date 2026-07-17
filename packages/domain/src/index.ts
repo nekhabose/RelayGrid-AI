@@ -14,6 +14,8 @@ export * from './broker-config';
 export * from './outreach';
 export * from './escalation';
 export * from './voice';
+export * from './availability-call';
+export * from './carrier-call';
 // Phase 2 — TMS & tracking, documents, email
 export * from './shipment';
 export * from './tracking-exception';

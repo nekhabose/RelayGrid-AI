@@ -24,6 +24,8 @@ const FREIGHT_OPS: Permission[] = [
   'drivers:manage',
   'appointments:manage',
   'carrier_portal:read',
+  // Use case 1 — place/settle autonomous carrier availability calls.
+  'voice:manage',
   // Phase 4 — two-sided marketplace: read the match graph / rate recs / liquidity
   // and drive carrier-falloff re-cover.
   'marketplace:read',

@@ -7,6 +7,7 @@ import { Forbidden } from '@/components/Forbidden';
 import { api, apiGetOrNull } from '@/lib/server-api';
 import { money, titleize, timestamp } from '@/lib/format';
 import { CoverLoad } from '@/components/CoverLoad';
+import { AvailabilityCall } from '@/components/AvailabilityCall';
 
 export const dynamic = 'force-dynamic';
 
@@ -60,12 +61,18 @@ export default async function LoadDetail({ params }: { params: Promise<{ id: str
       </div>
 
       {canCover ? (
-        <CoverLoad
-          loadId={load.id}
-          status={load.status}
-          brokerName="RelayGrid"
-          carriers={carriers.map((c) => ({ id: c.id, legalName: c.legalName, mcNumber: c.mcNumber }))}
-        />
+        <>
+          <AvailabilityCall
+            loadId={load.id}
+            carriers={carriers.map((c) => ({ id: c.id, legalName: c.legalName, mcNumber: c.mcNumber }))}
+          />
+          <CoverLoad
+            loadId={load.id}
+            status={load.status}
+            brokerName="RelayGrid"
+            carriers={carriers.map((c) => ({ id: c.id, legalName: c.legalName, mcNumber: c.mcNumber }))}
+          />
+        </>
       ) : (
         <Card>
           <p className="muted">

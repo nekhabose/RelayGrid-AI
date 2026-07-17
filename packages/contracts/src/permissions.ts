@@ -58,6 +58,7 @@ export const PERMISSIONS = [
   'messaging:manage',
   'appointments:manage',
   'carrier_portal:read',
+  'voice:manage', // place/settle autonomous carrier voice calls (use case 1, §15)
   // Phase 4 permissions (two-sided marketplace)
   'marketplace:read',
   'recovery:manage',

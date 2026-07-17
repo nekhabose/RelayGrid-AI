@@ -64,7 +64,58 @@ apps/
   api/            NestJS HTTP layer: /v1/{loads,carriers,availability,bookings,dashboard,config,reviews,
                   integrations,shipments,documents,emails,drivers,carrier-preferences,messages,offers,appointments}
   workflow-worker/ Temporal worker (real activities delegating to services) + the outbox relay (G1)
+  voice-service/   real-time carrier voice runtime: Twilio Media Streams → STT → dialogue → TTS (use case 1)
 ```
+
+## Use Case 1 — Carrier Availability Call (voice)
+
+The first voice call in load coverage: the AI dials a matched carrier and asks
+whether they have a truck for a specific load, capturing interest, truck
+availability, equipment, pickup, delivery constraints, whether it reached the
+right dispatcher, and how the carrier wants the details (SMS/email). See
+[`usecase1.md`](./usecase1.md) for the full architecture and phase-by-phase log.
+
+**The contract.** Every call reduces to a schema-validated outcome — the model is
+never trusted for a transactional fact (§26.7):
+
+```jsonc
+{ "outcome": "interested", "truckAvailable": true,
+  "equipmentType": "dry_van", "pickupAvailability": "2026-07-20T08:00:00-05:00" }
+```
+
+`reduceToCoverageSignal` marks a carrier a live coverage candidate **only** on
+`interested` + a confirmed truck; a failed/invalid extraction degrades to a safe
+`no_answer`, never a fabricated yes.
+
+**The pipeline.**
+
+```
+Broker console (AvailabilityCall.tsx)
+  → POST /v1/voice/availability-call        apps/api voice/ module
+  → TwilioTelephonyProvider.placeCall()     (records a CarrierCall)
+  → Twilio Media Streams (μ-law 8k WS)  ──▶  apps/voice-service
+        Deepgram STT → AvailabilityCallDialogue (script FSM) → ElevenLabs TTS
+        on hangup: gateway.structured(AvailabilityCallExtractionSchema)
+  → POST /v1/voice/webhook                  persist outcome + emit carrier_call.*
+  → CoverLoadOrchestrator step-0 screen     (skip non-viable carriers before negotiating)
+```
+
+**Where it lives.** Domain contract + `CarrierCall` aggregate
+(`packages/domain`); extraction analyst + dialogue FSM + call session + service
+(`packages/app-core`); dependency-free Deepgram/ElevenLabs/Twilio-media adapters
+(`packages/providers`); the real-time runtime with a dependency-free RFC 6455
+server (`apps/voice-service`); the `voice/` HTTP module + `carrier_calls` table
+(`apps/api`, `packages/db`); the console panel (`apps/web`).
+
+**Run the pipeline with no telephony** (the simulate-first harness):
+
+```bash
+pnpm vitest run packages/app-core/src/availability-call-e2e.test.ts
+pnpm vitest run apps/voice-service            # dialogue, RFC 6455 codec, controller, segmenter
+```
+
+Going live only adds credentials — see the go-live checklist in `usecase1.md`
+and the voice vars in `.env.example`.
 
 ## Phase G0 — Production Foundations (durability · real auth · edge · CI/CD)
 

@@ -53,6 +53,36 @@ export async function httpRequest(url: string, options: HttpOptions = {}): Promi
   }
 }
 
+export interface HttpBytesResponse {
+  status: number;
+  headers: Headers;
+  bytes: Buffer;
+}
+
+/**
+ * Like `httpRequest` but returns the raw response bytes — for binary vendor
+ * payloads such as synthesized speech audio. Same timeout + typed-error contract.
+ */
+export async function httpBytes(url: string, options: HttpOptions = {}): Promise<HttpBytesResponse> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const provider = options.provider ?? 'http';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 30_000);
+  try {
+    const res = await fetchImpl(url, {
+      method: options.method ?? 'GET',
+      headers: options.headers,
+      body: options.body as Uint8Array | string | undefined,
+      signal: controller.signal,
+    });
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (!res.ok) throw new HttpError(provider, res.status, buf.toString('utf8'));
+    return { status: res.status, headers: res.headers, bytes: buf };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function httpJson<T = unknown>(url: string, options: HttpOptions = {}): Promise<T> {
   const res = await httpRequest(url, options);
   try {

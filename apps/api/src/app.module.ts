@@ -15,6 +15,7 @@ import { PingController } from './ping/ping.controller';
 import { LoadsController } from './loads/loads.controller';
 import { CarriersController } from './carriers/carriers.controller';
 import { AvailabilityController } from './availability/availability.controller';
+import { VoiceController } from './voice/voice.controller';
 import { BookingsController } from './bookings/bookings.controller';
 import { DashboardController } from './dashboard/dashboard.controller';
 import { BrokerConfigController } from './broker-config/broker-config.controller';
@@ -55,6 +56,7 @@ export class AppModule {
         LoadsController,
         CarriersController,
         AvailabilityController,
+        VoiceController,
         BookingsController,
         BrokerConfigController,
         ReviewsController,

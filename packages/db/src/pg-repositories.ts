@@ -4,6 +4,7 @@ import type {
   Appointment,
   BrokerConfig,
   Carrier,
+  CarrierCall,
   CarrierOffer,
   CarrierPreference,
   CarrierRelationship,
@@ -50,6 +51,7 @@ export function buildPgRepositories(pool: Pool): BuildOptions {
     // Phase 1 aggregates (versioned).
     loads: new PgStore<Load>(pool, 'loads'),
     carriers: new PgStore<Carrier>(pool, 'carriers'),
+    carrierCalls: new PgStore<CarrierCall>(pool, 'carrier_calls'),
     availability: new PgStore<TruckAvailability>(pool, 'truck_availability'),
     brokerConfigs: new PgStore<BrokerConfig>(pool, 'broker_configs'),
     reviews: new PgStore<ReviewRequest>(pool, 'review_requests'),
