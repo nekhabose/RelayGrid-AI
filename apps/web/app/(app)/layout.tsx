@@ -2,6 +2,7 @@ import { Sidebar } from '@/components/Sidebar';
 import { Topbar } from '@/components/Topbar';
 import { visibleNav } from '@/lib/nav';
 import { pageSession } from '@/lib/guard';
+import { RouteTransition } from '@/components/world/RouteTransition';
 
 /**
  * Authenticated app shell (Workstream G3.1). Wraps every console surface with a
@@ -21,7 +22,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
       <div className="main">
         <Topbar userId={session.userId} tenantId={session.tenantId} roles={session.roles} />
         <main id="main" className="content">
-          {children}
+          <RouteTransition>{children}</RouteTransition>
         </main>
       </div>
     </div>
