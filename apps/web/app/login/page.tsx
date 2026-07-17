@@ -19,7 +19,7 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
           <span>RelayGrid Console</span>
         </div>
         <h1>Sign in</h1>
-        <p className="muted">AI-native freight operations — one console for brokers, carriers, ops, compliance, and admins.</p>
+        <p className="muted">One console for AI-native freight — pick a persona to explore.</p>
         <LoginForm personas={PERSONAS} devEnabled={config.devLoginEnabled} next={next} />
       </div>
     </div>
