@@ -23,7 +23,7 @@ export default async function IdentityPage() {
   if (!canDo(session, 'identity:manage')) return <Forbidden permission="identity:manage" />;
 
   const [idp, roles, scimUsers] = await Promise.all([
-    apiGetOrNull<{ protocol?: string; issuer?: string }>('/v1/enterprise/identity/idp'),
+    apiGetOrNull<{ protocol?: string; issuer?: string; signingAlg?: string }>('/v1/enterprise/identity/idp'),
     api<CustomRole[]>('/v1/enterprise/identity/roles'),
     canDo(session, 'scim:provision') ? api<ScimUser[]>('/v1/scim/v2/Users') : Promise.resolve<ScimUser[]>([]),
   ]);

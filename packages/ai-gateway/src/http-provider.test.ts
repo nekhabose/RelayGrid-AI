@@ -1,9 +1,10 @@
 import { createServer, type Server } from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AnthropicModelProvider, OpenAiModelProvider } from './http-provider';
+import { AnthropicModelProvider, GroqModelProvider, OpenAiModelProvider } from './http-provider';
 import { createModelGateway, defaultPromptRegistry } from './factory';
 import { ModelGateway } from './gateway';
 import { PromptRegistry } from './prompt-registry';
+import { costOf } from './pricing';
 
 /**
  * G2.1 proof: the real model providers speak their vendors' HTTP wire format and
@@ -72,6 +73,57 @@ describe('AnthropicModelProvider (real Messages API wire format)', () => {
     expect(sent.auth).toBe('sk-test');
     expect((sent.body as { messages: { content: string }[] }).messages[0].content).toBe('U');
     expect((sent.body as { system: string }).system).toBe('S');
+  });
+});
+
+describe('GroqModelProvider (OpenAI-compatible wire format)', () => {
+  it('POSTs the chat-completions shape with a bearer token and reads usage back', async () => {
+    const fake = await fakeServer((req) => {
+      expect(req.path).toBe('/v1/chat/completions');
+      return {
+        status: 200,
+        json: {
+          choices: [{ message: { content: 'ranked #1 — freshest capacity' } }],
+          usage: { prompt_tokens: 9, completion_tokens: 4 },
+        },
+      };
+    });
+    const provider = new GroqModelProvider({ apiKey: 'gsk-test', model: 'llama-3.3-70b-versatile', baseUrl: fake.url });
+    expect(provider.name).toBe('groq');
+    const result = await provider.complete({ promptId: 'x', tenantId: 't', system: 'S', user: 'U' });
+    expect(result.text).toBe('ranked #1 — freshest capacity');
+    expect(result.usage).toEqual({ inputTokens: 9, outputTokens: 4 });
+    const sent = fake.calls.at(-1)!;
+    expect(sent.auth).toBe('Bearer gsk-test');
+    const body = sent.body as { model: string; messages: { role: string; content: string }[] };
+    expect(body.model).toBe('llama-3.3-70b-versatile');
+    expect(body.messages).toEqual([
+      { role: 'system', content: 'S' },
+      { role: 'user', content: 'U' },
+    ]);
+    // Cost accounting resolves a real per-token price for the Groq model.
+    expect(costOf('llama-3.3-70b-versatile', result.usage)).toBeGreaterThan(0);
+    fake.server.close();
+  });
+
+  it('is selectable as the primary via the factory, with OpenAI/Anthropic as fallbacks', async () => {
+    const groq = await fakeServer(() => ({ status: 500, json: { error: 'boom' } }));
+    const openai = await fakeServer(() => ({
+      status: 200,
+      json: { choices: [{ message: { content: 'from openai fallback' } }], usage: { prompt_tokens: 2, completion_tokens: 2 } },
+    }));
+    const gateway = createModelGateway({
+      defaultProvider: 'groq',
+      groqApiKey: 'gsk',
+      groqBaseUrl: groq.url,
+      openaiApiKey: 'osk',
+      openaiBaseUrl: openai.url,
+    });
+    const result = await gateway.complete({ promptId: 'match.explain', tenantId: 't', user: 'why?' });
+    expect(result.provider).toBe('openai'); // groq failed → fell over to the configured fallback
+    expect(result.text).toBe('from openai fallback');
+    groq.server.close();
+    openai.server.close();
   });
 });
 

@@ -116,19 +116,23 @@ export class AnthropicModelProvider implements ModelProvider {
 }
 
 /**
- * OpenAI Chat Completions adapter (the configured fallback). Same port; the
- * gateway routes to it only when the primary throws (spec §26.2, §33.3).
+ * OpenAI-compatible Chat Completions adapter. OpenAI, Groq, Together, Fireworks,
+ * vLLM, and most self-hosted gateways all speak the identical `/v1/chat/completions`
+ * request/response shape, so one implementation serves them all — the only
+ * differences are the provider name (for cost/metric attribution), the API base,
+ * and the model id. Concrete subclasses fix the first two.
  */
-export class OpenAiModelProvider implements ModelProvider {
-  readonly name = 'openai';
+export class OpenAiCompatibleProvider implements ModelProvider {
+  readonly name: string;
   readonly model: string;
   private readonly opts: Required<Omit<HttpProviderOptions, 'model'>>;
 
-  constructor(options: HttpProviderOptions) {
+  constructor(name: string, defaultBaseUrl: string, options: HttpProviderOptions) {
+    this.name = name;
     this.model = options.model;
     this.opts = {
       apiKey: options.apiKey,
-      baseUrl: options.baseUrl ?? 'https://api.openai.com',
+      baseUrl: options.baseUrl ?? defaultBaseUrl,
       timeoutMs: options.timeoutMs ?? 30_000,
       fetchImpl: options.fetchImpl ?? fetch,
     };
@@ -163,5 +167,27 @@ export class OpenAiModelProvider implements ModelProvider {
       },
       latencyMs: Date.now() - started,
     };
+  }
+}
+
+/**
+ * OpenAI Chat Completions adapter (a configured fallback). Same port; the
+ * gateway routes to it only when the primary throws (spec §26.2, §33.3).
+ */
+export class OpenAiModelProvider extends OpenAiCompatibleProvider {
+  constructor(options: HttpProviderOptions) {
+    super('openai', 'https://api.openai.com', options);
+  }
+}
+
+/**
+ * Groq adapter. Groq serves its models behind an OpenAI-compatible endpoint
+ * (`https://api.groq.com/openai/v1/chat/completions`), so it reuses the shared
+ * implementation verbatim — only the provider name (for cost attribution) and
+ * the API base differ. Selected with `AI_DEFAULT_PROVIDER=groq` + `GROQ_API_KEY`.
+ */
+export class GroqModelProvider extends OpenAiCompatibleProvider {
+  constructor(options: HttpProviderOptions) {
+    super('groq', 'https://api.groq.com/openai', options);
   }
 }

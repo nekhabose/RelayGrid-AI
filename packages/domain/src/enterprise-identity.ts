@@ -3,6 +3,7 @@ import { ConflictError, ValidationError, isPermission, isRole } from '@relaygrid
 import type { Permission, Role } from '@relaygrid/contracts';
 import { StateMachine } from './state-machine';
 import { permissionsForRoles } from './rbac';
+import { ASSERTION_ALGS, isAssertionAlg, type AssertionAlg } from './sso-assertion';
 
 /**
  * Enterprise identity (spec §8 / plan Phase 5). Everything here is DETERMINISTIC:
@@ -52,6 +53,20 @@ export interface IdentityProviderConfig extends TenantOwned {
   defaultRole: Role;
   attributeMappings: AttributeRoleMapping[];
   scimEnabled: boolean;
+  /**
+   * Signature algorithm of the IdP's SSO assertions (§8.3). `RS*` uses the
+   * IdP's signing certificate/public key; `HS256` a shared secret.
+   */
+  signingAlg: AssertionAlg;
+  /**
+   * Trust material verifying assertion signatures — PEM public key(s) /
+   * certificate(s) for `RS*`, or the shared secret for `HS256`. Multiple entries
+   * support key rotation. Empty ⇒ JIT provisioning cannot verify and fails
+   * closed (a signed assertion is required — §3.2 hardening).
+   */
+  signingKeys: string[];
+  /** Expected assertion audience (`aud`), if the IdP scopes tokens to us. */
+  audience?: string;
   createdAt: string;
   updatedAt: string;
   version: number;
@@ -66,6 +81,9 @@ export interface NewIdpConfigInput {
   defaultRole?: Role;
   attributeMappings?: AttributeRoleMapping[];
   scimEnabled?: boolean;
+  signingAlg?: AssertionAlg;
+  signingKeys?: string[];
+  audience?: string;
   now: string;
 }
 
@@ -82,6 +100,9 @@ export function createIdpConfig(input: NewIdpConfigInput): IdentityProviderConfi
     if (!isRole(m.role)) errors.push(`unknown role in mapping: ${m.role}`);
     if (!m.attribute.trim() || !m.equals.trim()) errors.push('mapping needs attribute and equals');
   }
+  const signingAlg = input.signingAlg ?? 'RS256';
+  if (!isAssertionAlg(signingAlg)) errors.push(`unknown signingAlg ${signingAlg} (one of ${ASSERTION_ALGS.join(', ')})`);
+  const signingKeys = (input.signingKeys ?? []).map((k) => k.trim()).filter(Boolean);
   if (errors.length) throw new ValidationError('IdP config failed validation', errors);
   return {
     id: input.tenantId,
@@ -93,6 +114,9 @@ export function createIdpConfig(input: NewIdpConfigInput): IdentityProviderConfi
     defaultRole,
     attributeMappings: input.attributeMappings ?? [],
     scimEnabled: input.scimEnabled ?? false,
+    signingAlg,
+    signingKeys,
+    audience: input.audience?.trim() || undefined,
     createdAt: input.now,
     updatedAt: input.now,
     version: 1,

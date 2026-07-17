@@ -28,7 +28,8 @@ import type { BuildOptions } from './application';
  *
  * The AI layer is always wired (defaulting to the hermetic `mock` provider), so
  * match explanations and the voice-extraction path are exercisable with zero
- * keys; `AI_DEFAULT_PROVIDER=anthropic` (or `openai`) swaps in a real model.
+ * keys; `AI_DEFAULT_PROVIDER=anthropic` (or `openai`/`groq`) swaps in a real
+ * model (with the others, when their keys are present, as ordered fallbacks).
  */
 export function buildProvidersFromEnv(env: NodeJS.ProcessEnv, logger: Logger): Partial<BuildOptions> {
   const bag: Partial<BuildOptions> = {};
@@ -42,6 +43,8 @@ export function buildProvidersFromEnv(env: NodeJS.ProcessEnv, logger: Logger): P
       anthropicModel: env.ANTHROPIC_MODEL || undefined,
       openaiApiKey: env.OPENAI_API_KEY || undefined,
       openaiModel: env.OPENAI_MODEL || undefined,
+      groqApiKey: env.GROQ_API_KEY || undefined,
+      groqModel: env.GROQ_MODEL || undefined,
     },
     {
       logger,

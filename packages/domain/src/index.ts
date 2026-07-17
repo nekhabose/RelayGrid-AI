@@ -33,6 +33,7 @@ export * from './relationship';
 export * from './marketplace';
 // Phase 5 — Enterprise Platform
 export * from './enterprise-identity';
+export * from './sso-assertion';
 export * from './edi';
 export * from './audit-report';
 export * from './encryption';

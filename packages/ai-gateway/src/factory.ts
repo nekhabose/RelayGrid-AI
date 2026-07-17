@@ -1,6 +1,6 @@
 import type { Logger } from '@relaygrid/contracts';
 import { ModelGateway, type UsageEvent } from './gateway';
-import { AnthropicModelProvider, OpenAiModelProvider } from './http-provider';
+import { AnthropicModelProvider, GroqModelProvider, OpenAiModelProvider } from './http-provider';
 import { MockModelProvider } from './mock-provider';
 import { PromptRegistry, type PromptVersion } from './prompt-registry';
 import type { ModelProvider } from './types';
@@ -12,7 +12,7 @@ import type { ModelProvider } from './types';
  * network); `anthropic` is the intended default with `openai` as the automatic
  * fallback in the gateway chain (spec §26.2, §33.3).
  */
-export type AiProviderKind = 'mock' | 'anthropic' | 'openai';
+export type AiProviderKind = 'mock' | 'anthropic' | 'openai' | 'groq';
 
 export interface AiGatewayConfig {
   defaultProvider: AiProviderKind;
@@ -20,9 +20,12 @@ export interface AiGatewayConfig {
   anthropicModel?: string;
   openaiApiKey?: string;
   openaiModel?: string;
+  groqApiKey?: string;
+  groqModel?: string;
   /** Test seams: override the vendor base URLs and inject a fetch. */
   anthropicBaseUrl?: string;
   openaiBaseUrl?: string;
+  groqBaseUrl?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }
@@ -84,6 +87,17 @@ function openai(config: AiGatewayConfig): OpenAiModelProvider {
   });
 }
 
+function groq(config: AiGatewayConfig): GroqModelProvider {
+  if (!config.groqApiKey) throw new Error('GROQ_API_KEY is required for AI_DEFAULT_PROVIDER=groq');
+  return new GroqModelProvider({
+    apiKey: config.groqApiKey,
+    model: config.groqModel ?? 'llama-3.3-70b-versatile',
+    baseUrl: config.groqBaseUrl,
+    fetchImpl: config.fetchImpl,
+    timeoutMs: config.timeoutMs,
+  });
+}
+
 /**
  * Build the gateway. When Anthropic is primary and an OpenAI key is present, the
  * gateway is given OpenAI as an ordered fallback (real cross-provider failover).
@@ -100,9 +114,16 @@ export function createModelGateway(
     case 'anthropic':
       primary = anthropic(config);
       if (config.openaiApiKey) fallbacks.push(openai(config));
+      if (config.groqApiKey) fallbacks.push(groq(config));
       break;
     case 'openai':
       primary = openai(config);
+      if (config.anthropicApiKey) fallbacks.push(anthropic(config));
+      if (config.groqApiKey) fallbacks.push(groq(config));
+      break;
+    case 'groq':
+      primary = groq(config);
+      if (config.openaiApiKey) fallbacks.push(openai(config));
       if (config.anthropicApiKey) fallbacks.push(anthropic(config));
       break;
     case 'mock':

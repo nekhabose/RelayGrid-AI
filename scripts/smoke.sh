@@ -27,6 +27,17 @@ jwt() {
   sig=$(printf '%s.%s' "$hdr" "$pl" | openssl dgst -sha256 -hmac "$secret" -binary | b64url)
   printf '%s.%s.%s' "$hdr" "$pl" "$sig"
 }
+
+# Mint a signed HS256 SSO assertion (§8.3): assertion <sub> <email> <extra-json> <issuer> <secret>
+# <extra-json> is merged into the payload (e.g. attribute claims like "groups").
+assertion() {
+  local sub="$1" email="$2" extra="$3" issuer="$4" secret="$5" hdr pl now exp
+  now=$(date +%s); exp=$((now + 300))
+  hdr=$(printf '{"alg":"HS256","typ":"JWT"}' | b64url)
+  pl=$(printf '{"iss":"%s","sub":"%s","email":"%s","iat":%s,"exp":%s,%s}' "$issuer" "$sub" "$email" "$now" "$exp" "$extra" | b64url)
+  sig=$(printf '%s.%s' "$hdr" "$pl" | openssl dgst -sha256 -hmac "$secret" -binary | b64url)
+  printf '%s.%s.%s' "$hdr" "$pl" "$sig"
+}
 TOKEN_A=$(jwt u1 "$TENANT_A" '["dispatcher"]')
 TOKEN_B=$(jwt u2 "$TENANT_B" '["dispatcher"]')
 TOKEN_DRIVER=$(jwt u3 "$TENANT_A" '["driver"]')
@@ -462,11 +473,22 @@ echo "Phase 5 enterprise identity, SSO & SCIM (§8)"
 
 # IdP config is gated by identity:manage (admins/owners hold it, dispatchers do not).
 check "dispatcher cannot configure IdP -> 403" "403" "$(status PUT /v1/enterprise/identity/idp "$TOKEN_A" '{"protocol":"saml","issuer":"https://idp.acme.com"}')"
-IDP_BODY='{"protocol":"saml","issuer":"https://idp.acme.com","enforcedDomains":["acme.com"],"attributeMappings":[{"attribute":"groups","equals":"dispatch","role":"dispatcher"}]}'
+# IdP registers its assertion-signing trust material (HS256 shared secret here;
+# a real IdP would register its RS256 signing certificate).
+IDP_SSO_SECRET='idp-sso-signing-secret-0123456789-abcdef'
+IDP_ISSUER='https://idp.acme.com'
+IDP_BODY=$(printf '{"protocol":"saml","issuer":"%s","enforcedDomains":["acme.com"],"attributeMappings":[{"attribute":"groups","equals":"dispatch","role":"dispatcher"}],"signingAlg":"HS256","signingKeys":["%s"]}' "$IDP_ISSUER" "$IDP_SSO_SECRET")
 check "admin configures IdP -> 200"    "200" "$(status PUT /v1/enterprise/identity/idp "$TOKEN_ADMIN" "$IDP_BODY")"
-# JIT provisioning maps the assertion group to the dispatcher role.
-JIT=$(jpost /v1/enterprise/identity/idp/jit "$TOKEN_ADMIN" '{"externalId":"ext-jit-1","email":"jo@acme.com","attributes":{"groups":["dispatch"]}}')
+# JIT provisioning now requires a cryptographically SIGNED assertion; subject,
+# email, and attributes come from the verified payload (§8.3 — closes the §3.2
+# forgeable-attributes seam). A correctly signed assertion maps groups→dispatcher.
+GOOD_ASSERTION=$(assertion ext-jit-1 jo@acme.com '"groups":["dispatch"]' "$IDP_ISSUER" "$IDP_SSO_SECRET")
+JIT=$(jpost /v1/enterprise/identity/idp/jit "$TOKEN_ADMIN" "$(printf '{"assertion":"%s"}' "$GOOD_ASSERTION")")
 check "JIT provisions with mapped role" "yes" "$(printf '%s' "$JIT" | grep -q '"jit_sso"' && echo yes || echo no)"
+check "JIT subject taken from assertion" "yes" "$(printf '%s' "$JIT" | grep -q '"ext-jit-1"' && echo yes || echo no)"
+# A forged assertion (wrong signing key) claiming administrator is rejected 401.
+FORGED_ASSERTION=$(assertion ext-attacker mallory@acme.com '"groups":["admin"]' "$IDP_ISSUER" 'attacker-secret-attacker-secret-01')
+check "forged JIT assertion -> 401"    "401" "$(status POST /v1/enterprise/identity/idp/jit "$TOKEN_ADMIN" "$(printf '{"assertion":"%s"}' "$FORGED_ASSERTION")")"
 
 # SCIM 2.0 user lifecycle, gated by scim:provision.
 SCIM=$(jpost /v1/scim/v2/Users "$TOKEN_ADMIN" '{"externalId":"scim-1","email":"pat@acme.com","roles":["read_only"]}')

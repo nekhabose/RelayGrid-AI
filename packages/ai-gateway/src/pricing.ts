@@ -23,6 +23,12 @@ export const MODEL_PRICING: Record<string, ModelPrice> = {
   'claude-haiku-4-5-20251001': { inputPerMillion: 0.8, outputPerMillion: 4 },
   'gpt-4o': { inputPerMillion: 2.5, outputPerMillion: 10 },
   'gpt-4o-mini': { inputPerMillion: 0.15, outputPerMillion: 0.6 },
+  // Groq (OpenAI-compatible endpoint) — public per-1M-token list prices.
+  'llama-3.3-70b-versatile': { inputPerMillion: 0.59, outputPerMillion: 0.79 },
+  'llama-3.1-8b-instant': { inputPerMillion: 0.05, outputPerMillion: 0.08 },
+  'openai/gpt-oss-120b': { inputPerMillion: 0.15, outputPerMillion: 0.75 },
+  'openai/gpt-oss-20b': { inputPerMillion: 0.1, outputPerMillion: 0.5 },
+  'moonshotai/kimi-k2-instruct': { inputPerMillion: 1, outputPerMillion: 3 },
   mock: { inputPerMillion: 0, outputPerMillion: 0 },
   'mock-1': { inputPerMillion: 0, outputPerMillion: 0 },
   default: { inputPerMillion: 5, outputPerMillion: 15 },

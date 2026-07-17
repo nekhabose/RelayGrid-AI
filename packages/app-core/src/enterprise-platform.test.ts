@@ -1,27 +1,87 @@
 import { describe, it, expect } from 'vitest';
-import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '@relaygrid/contracts';
-import { makeHarness, ctx } from './test-harness';
+import { ConflictError, ForbiddenError, NotFoundError, UnauthorizedError, ValidationError } from '@relaygrid/contracts';
+import { signSsoAssertion } from '@relaygrid/domain';
+import { makeHarness, ctx, CLOCK_NOW } from './test-harness';
+
+const IDP_SECRET = 'sso-signing-secret-0123456789-abcdef';
+const IDP_ISSUER = 'https://idp.acme.com';
+const CLOCK_MS = new Date(CLOCK_NOW).getTime();
+
+/** Mint the signed assertion an IdP (or SSO broker) would POST to the JIT path. */
+function assertion(claims: Record<string, unknown>, opts: { secret?: string; issuer?: string } = {}): string {
+  return signSsoAssertion(claims, {
+    secret: opts.secret ?? IDP_SECRET,
+    issuer: opts.issuer ?? IDP_ISSUER,
+    nowMs: CLOCK_MS,
+  });
+}
 
 const admin = () => ctx({ roles: ['administrator'] });
 const owner = () => ctx({ roles: ['org_owner'] });
 const dispatcher = () => ctx({ roles: ['dispatcher'] });
 
 describe('EnterpriseIdentityService — SSO/SCIM/RBAC (§8)', () => {
-  it('configures an IdP, JIT-provisions from an assertion, and enforces roles', async () => {
+  it('configures an IdP, JIT-provisions from a signed assertion, and enforces roles', async () => {
     const { app } = makeHarness();
     await app.enterpriseIdentityService.configureIdp(admin(), {
       protocol: 'saml',
-      issuer: 'https://idp.acme.com',
+      issuer: IDP_ISSUER,
       enforcedDomains: ['acme.com'],
       attributeMappings: [{ attribute: 'groups', equals: 'dispatch', role: 'dispatcher' }],
+      signingAlg: 'HS256',
+      signingKeys: [IDP_SECRET],
     });
     const user = await app.enterpriseIdentityService.jitProvision(admin(), {
-      externalId: 'ext-1',
-      email: 'jo@acme.com',
-      attributes: { groups: ['dispatch'] },
+      assertion: assertion({ sub: 'ext-1', email: 'jo@acme.com', groups: ['dispatch'] }),
     });
+    expect(user.externalId).toBe('ext-1');
+    expect(user.email).toBe('jo@acme.com');
     expect(user.roles).toEqual(['dispatcher']);
     expect(user.source).toBe('jit_sso');
+  });
+
+  it('rejects JIT assertions that are unsigned, tampered, wrong-issuer, or expired', async () => {
+    const { app } = makeHarness();
+    await app.enterpriseIdentityService.configureIdp(admin(), {
+      protocol: 'oidc',
+      issuer: IDP_ISSUER,
+      attributeMappings: [{ attribute: 'groups', equals: 'admin', role: 'administrator' }],
+      signingAlg: 'HS256',
+      signingKeys: [IDP_SECRET],
+    });
+
+    // Wrong signing key (a forged assertion privilege-escalating to administrator).
+    await expect(
+      app.enterpriseIdentityService.jitProvision(admin(), {
+        assertion: assertion({ sub: 'x', email: 'x@acme.com', groups: ['admin'] }, { secret: 'attacker-secret-attacker' }),
+      }),
+    ).rejects.toThrow(UnauthorizedError);
+
+    // Tampered payload: keep the real signature but swap the body's groups claim.
+    const good = assertion({ sub: 'x', email: 'x@acme.com', groups: ['dispatch'] });
+    const [h, , s] = good.split('.');
+    const forgedPayload = Buffer.from(
+      JSON.stringify({ iss: IDP_ISSUER, sub: 'x', email: 'x@acme.com', groups: ['admin'], exp: Math.floor(CLOCK_MS / 1000) + 300 }),
+    ).toString('base64url');
+    await expect(
+      app.enterpriseIdentityService.jitProvision(admin(), { assertion: `${h}.${forgedPayload}.${s}` }),
+    ).rejects.toThrow(UnauthorizedError);
+
+    // Wrong issuer (validly signed by our key, but claims a different issuer).
+    await expect(
+      app.enterpriseIdentityService.jitProvision(admin(), {
+        assertion: assertion({ sub: 'x', email: 'x@acme.com' }, { issuer: 'https://evil.example' }),
+      }),
+    ).rejects.toThrow(UnauthorizedError);
+
+    // Expired assertion.
+    const expired = signSsoAssertion(
+      { sub: 'x', email: 'x@acme.com' },
+      { secret: IDP_SECRET, issuer: IDP_ISSUER, nowMs: CLOCK_MS - 3_600_000, expiresInSec: 60 },
+    );
+    await expect(
+      app.enterpriseIdentityService.jitProvision(admin(), { assertion: expired }),
+    ).rejects.toThrow(UnauthorizedError);
   });
 
   it('SCIM provision is idempotent per externalId and deactivation is one-way', async () => {

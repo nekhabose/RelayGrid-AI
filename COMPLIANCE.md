@@ -98,7 +98,7 @@ construction; remaining items are environment/process:
 | Security misconfiguration | Fail-fast config schema; security headers; least-privilege DB roles | ✅ Closed (G0.3) |
 | SSRF / vendor egress | Vendor calls go through typed adapters behind circuit breakers | ✅ Closed (G2) |
 | Insufficient logging & monitoring | OTLP traces, metrics, immutable audit log | ✅ Closed (G4) |
-| SSO assertion-signature verification (enterprise JIT) | SAML/OIDC assertion signature verification | ⏳ Tracked (G0.2 follow-up) |
+| SSO assertion-signature verification (enterprise JIT) | SAML/OIDC assertion signature verification (`verifySsoAssertion`; signed-assertion-gated `jitProvision`) | ✅ Closed (post-G5) |
 | Third-party pentest engagement | External firm engagement + remediation cycle | ⏳ Process (internal review signed off in [`SECURITY.md`](./SECURITY.md); `pnpm security:scan` 12/12) |
 
 ## 5. Deferred by design (turn on with the production environment)

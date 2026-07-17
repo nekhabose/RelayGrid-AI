@@ -15,6 +15,8 @@ import {
   rolesFromAssertion,
   setUserActive,
   updateIdpConfig,
+  verifySsoAssertion,
+  type AssertionAlg,
   type AttributeRoleMapping,
   type CustomRole,
   type IdentityProviderConfig,
@@ -41,6 +43,9 @@ export interface ConfigureIdpInput {
   defaultRole?: Role;
   attributeMappings?: AttributeRoleMapping[];
   scimEnabled?: boolean;
+  signingAlg?: AssertionAlg;
+  signingKeys?: string[];
+  audience?: string;
 }
 
 export interface ScimProvisionInput {
@@ -51,10 +56,16 @@ export interface ScimProvisionInput {
 }
 
 export interface JitProvisionInput {
-  externalId: string;
-  email: string;
+  /**
+   * The IdP's cryptographically signed SSO assertion (a compact JWS — an OIDC
+   * `id_token` or a broker-normalized SAML response). The subject, email, and
+   * attributes are derived from the VERIFIED payload; a caller-supplied
+   * attribute map is never trusted (§3.2 / §8.3 hardening).
+   */
+  assertion: string;
+  /** Optional expected audience for this exchange (overrides the config). */
+  audience?: string;
   displayName?: string;
-  attributes: Record<string, string | string[]>;
 }
 
 export interface DefineRoleInput {
@@ -134,17 +145,43 @@ export class EnterpriseIdentityService {
     });
   }
 
-  /** JIT provisioning from a validated SSO assertion (§8.2). */
+  /**
+   * JIT provisioning from a cryptographically verified SSO assertion (§8.2/§8.3).
+   * The assertion's signature is checked against the tenant's configured IdP
+   * trust material; the subject, email, and role-mapping attributes come from the
+   * VERIFIED payload only. An unsigned, tampered, wrong-key, wrong-issuer,
+   * wrong-audience, or expired assertion throws `UnauthorizedError` → 401 (this
+   * closes the forgeable-attributes seam in §3.2). Verification failure is
+   * audited before it is surfaced.
+   */
   async jitProvision(ctx: RequestContext, input: JitProvisionInput): Promise<ManagedUser> {
     return withSpan('EnterpriseIdentityService.jitProvision', async () => {
       authorize(ctx, 'scim:provision', ctx.tenantId);
       const config = await this.deps.idpConfigs.findById(ctx, ctx.tenantId);
       if (!config) throw new NotFoundError('no IdP configured for tenant');
       if (!config.jitProvisioning) throw new ConflictError('JIT provisioning is disabled for this tenant');
-      const roles = rolesFromAssertion(config, input.attributes);
+
+      let verified;
+      try {
+        verified = verifySsoAssertion(config, input.assertion, {
+          nowMs: this.deps.clock.now().getTime(),
+          audience: input.audience,
+        });
+      } catch (err) {
+        await audit(this.deps, ctx, {
+          action: 'identity.provision_user',
+          resourceType: 'managed_user',
+          resourceId: ctx.tenantId,
+          outcome: 'failure',
+          metadata: { source: 'jit_sso', reason: err instanceof Error ? err.message : 'assertion rejected' },
+        });
+        throw err;
+      }
+
+      const roles = rolesFromAssertion(config, verified.attributes);
       return this.provision(ctx, {
-        externalId: input.externalId,
-        email: input.email,
+        externalId: verified.subject,
+        email: verified.email,
         displayName: input.displayName,
         roles,
         source: 'jit_sso',

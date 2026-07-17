@@ -18,13 +18,17 @@ const IdpBody = z.object({
     .array(z.object({ attribute: z.string().min(1), equals: z.string().min(1), role: z.enum(ROLES) }))
     .optional(),
   scimEnabled: z.boolean().optional(),
+  signingAlg: z.enum(['RS256', 'RS384', 'RS512', 'HS256']).optional(),
+  signingKeys: z.array(z.string().min(1)).optional(),
+  audience: z.string().optional(),
 });
 
 const JitBody = z.object({
-  externalId: z.string().min(1),
-  email: z.string().min(1),
+  // A signed SSO assertion (compact JWS). Subject/email/attributes are taken
+  // from the verified payload — no caller-supplied identity is trusted (§8.3).
+  assertion: z.string().min(1),
+  audience: z.string().optional(),
   displayName: z.string().optional(),
-  attributes: z.record(z.union([z.string(), z.array(z.string())])),
 });
 
 const RoleBody = z.object({

@@ -32,6 +32,12 @@ silently drift from the running system. Control-to-SOC-2 mapping lives in
   (`@Public()` opt-out for health only) so no controller ships unauthenticated;
   deterministic RBAC grant map (`packages/domain/src/rbac.ts`); short-lived
   service-to-service tokens.
+- **Enterprise SSO.** Cryptographic **SAML/OIDC assertion-signature verification** on the
+  JIT-provisioning path (`packages/domain/src/sso-assertion.ts`): `jitProvision` requires a
+  signed assertion (compact JWS — OIDC `id_token` / broker-normalized SAML) and derives the
+  subject/email/attributes from the *verified* payload only; RS256/384/512 (IdP cert) + HS256,
+  algorithm pinned, `iss`/`aud`/`exp`/`nbf` enforced. A forged/tampered/wrong-issuer/expired
+  assertion → 401 (audited). No caller-supplied attribute map is trusted.
 - **Tenant isolation.** RLS `FORCE ROW LEVEL SECURITY` on every tenant-owned table,
   enforced against a non-superuser role; proven cross-tenant = 0 rows at the DB
   (`pg-adapters.test.ts`, `pg-g1/g4/g5.test.ts`).
@@ -74,9 +80,6 @@ silently drift from the running system. Control-to-SOC-2 mapping lives in
 
 - **External penetration test** — a third-party pentest engagement is scheduled as part of
   the SOC 2 Type II program; findings will be tracked to remediation in `COMPLIANCE.md`.
-- **SAML/OIDC assertion-signature verification** for the enterprise JIT-SSO
-  `jitProvision` path (carried from G0.2; the load-bearing S1 — forgeable *API* identity —
-  is closed).
 - **Automated dependency + container scanning** (SCA/SBOM) wired into CI, and secret
   scanning on the repo.
 - **KMS in the customer's own HSM** (AWS/GCP/Azure KMS adapter behind the existing
